@@ -5,3 +5,11 @@
 __pycache__/
 .venv/
 venv/
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!terraform.tfvars.example
+.terraform.lock.hcl
+.pytest_cache/
+.ruff_cache/

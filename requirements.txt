@@ -4,3 +4,4 @@ pydantic>=2,<3
 aiosqlite
 opentelemetry-api
 opentelemetry-sdk
+google-cloud-secret-manager

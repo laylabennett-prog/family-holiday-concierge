@@ -207,6 +207,12 @@ class ItineraryPlanRequest(BaseModel):
         le=17,
         description="Age of the child in years (1 to 17).",
     )
+    days: int = Field(
+        default=1,
+        ge=1,
+        le=7,
+        description="Number of itinerary days to plan (1 to 7).",
+    )
 
     @field_validator("destination", "season", "price_tier", mode="before")
     @classmethod
@@ -228,6 +234,7 @@ class ItineraryPlanSuccess(BaseModel):
     destination: SupportedCity
     season: Season
     child_age: int
+    days: int = 1
     weather: SeasonalWeather
     morning_activity: FamilyActivity
     afternoon_activity: FamilyActivity

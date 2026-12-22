@@ -1,4 +1,4 @@
-# Family Holiday Concierge (v1 Spec)
+# Family Holiday Concierge (v1–v5 Spec)
 
 ## Problem
 Planning a family holiday when an adult is vegetarian and a child is not means
@@ -21,14 +21,13 @@ meat-only venue in Lisbon so we can verify vegetarian filtering works).
    - Strict Pydantic v2 input validation (destination, adult_diet, child_diet, price_tier).
    - Guided error handling: if a city is unsupported or no venue matches, return a
      structured error dict with recovery_instructions and valid_options instead of crashing.
-3. Model: gemini-3.5-flash for v1 (we will add Pro routing and multi-agent in Stage 2).
+3. Model: gemini-3.5-flash for fast lookups (paired with Pro routing and multi-agent in Stage 2).
 4. Load GEMINI_API_KEY from the environment only (never hardcode keys).
 
 ## Stage 2 (v2): Multi-Agent, Routing, Guardrails & HITL
 
 ### Scope Boundary
-Stay 100% synthetic and in-memory only (no real names, emails, keys, internal links,
-persistent SQLite/memory, OpenTelemetry/JSON logging, or Terraform yet).
+100% synthetic data only (no real names, emails, keys, real project IDs, or internal links).
 
 ### Multi-Agent Architecture (ADK)
 - `root_agent` (Coordinator `LlmAgent`): Greets families in friendly British English
@@ -70,10 +69,9 @@ persistent SQLite/memory, OpenTelemetry/JSON logging, or Terraform yet).
 ## Stage 3 (v3): Context, Persistent State, Compaction & Async Memory
 
 ### Scope Boundary
-Stay 100% synthetic (no real names, emails, keys, internal links, Day 4 OpenTelemetry/JSON
-logging/full PII redaction, or Day 5 Terraform/Secret Manager/CI yet). Keep the verified
-models (`gemini-3.5-flash` and `gemini-3.1-pro-preview`) and keep `root_agent` loadable
-by `adk web`.
+100% synthetic data (no real names, emails, keys, real project IDs, or internal links).
+Keep the verified models (`gemini-3.5-flash` and `gemini-3.1-pro-preview`) and keep
+`root_agent` loadable by `adk web`.
 
 ### Persistent Session State (`holiday_concierge/memory/store.py`)
 - `ConciergeStateStore` backed by SQLite (path from `CONCIERGE_DB_PATH`, defaulting to
@@ -115,8 +113,7 @@ by `adk web`.
 ### Scope Boundary
 Keep everything 100% synthetic, preserve verified models (`gemini-3.5-flash` and
 `gemini-3.1-pro-preview`), preserve all v1/v2/v3 behaviour, and keep `root_agent`
-loadable by `adk web`. Do not add Day 5 Secret Manager, Terraform, Dockerfile, or a
-full pytest/eval suite yet.
+loadable by `adk web`.
 
 ### PII Redaction (`holiday_concierge/observability/redaction.py`)
 - `redact_text()` and recursive `redact_pii()` scrub emails, phone numbers, credit card
@@ -151,3 +148,40 @@ full pytest/eval suite yet.
   `latency_ms`, `error_code`, redacted `summary`) afterwards.
 - Wired into `ConciergePolicyPlugin`, `before_tool_callback`, and `after_tool_callback`
   across the agent team.
+
+## Stage 5 (v5): Evals, Terraform IaC, CI/CD & Secret Manager
+
+### Scope & Hygiene
+Keep everything 100% synthetic (no real names, emails, API keys, real GCP project IDs,
+or internal links), preserve all v1–v4 behaviour and verified models (`gemini-3.5-flash`
+and `gemini-3.1-pro-preview`), and keep `root_agent` loadable by `adk web`.
+
+### Secure Secret Management (`holiday_concierge/secrets.py`)
+- `load_secret(secret_name, env_var, settings=None, version="latest", secret_client=None)`
+  and `ensure_gemini_api_key()` fetch secrets from Google Cloud Secret Manager when
+  `USE_SECRET_MANAGER=true` (with optional injected `secret_client` for unit tests and
+  `SecretNotConfiguredError` that never logs or prints secret values), falling back to
+  `os.getenv` for local development.
+- Wired into `build_runner()` in `holiday_concierge/agent.py` without breaking `adk web`
+  imports when no key is present at import time.
+
+### Automated Evaluation Suite & CI/CD
+- `evals/golden_dataset.json` (10 synthetic test cases) and `evals/run_eval.py` running
+  in an isolated temporary SQLite database, validating exported Pydantic JSON schemas,
+  printing a JSON summary report, and exiting `0` only on a 100% pass.
+- Offline `pytest` suite under `tests/` (`test_tools.py`, `test_memory.py`,
+  `test_guardrails_and_routing.py`, `test_observability.py`, `test_secrets.py`,
+  `test_agent_wiring.py`) using temp directories and zero live LLM calls.
+- `pyproject.toml` (pytest + ruff config, `line-length = 120`) and
+  `.github/workflows/ci.yml` (`permissions: contents: read`) running `ruff check`,
+  `pytest -v`, `python evals/run_eval.py`, and Terraform format/validate checks.
+
+### Infrastructure as Code & Packaging
+- `infra/terraform/` (`versions.tf`, `variables.tf`, `main.tf`, `outputs.tf`,
+  `terraform.tfvars.example` with `"your-sandbox-project-id"` placeholder) provisioning
+  GCP APIs, a least-privilege service account, Artifact Registry Docker repo, Secret
+  Manager secret container (value added out-of-band), private versioned GCS state bucket,
+  minimal IAM bindings, and an internal-only Cloud Run v2 service mounting `GEMINI_API_KEY`
+  via `secret_key_ref`.
+- Slim non-root `Dockerfile` (`adk api_server --host 0.0.0.0 --port ${PORT} .`),
+  `Makefile` (`lint`, `test`, `eval`, `tf-validate`), and Apache 2.0 `LICENSE`.

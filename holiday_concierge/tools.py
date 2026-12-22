@@ -333,8 +333,9 @@ def plan_family_day_itinerary(
     child_diet: str,
     price_tier: str = "any",
     child_age: int = 8,
+    days: int = 1,
 ) -> dict[str, Any]:
-    """Build a fictional one-day family itinerary matching weather and dual-diet needs.
+    """Build a fictional family itinerary matching weather, trip length, and dual-diet needs.
 
     Combines synthetic seasonal weather, two weather-appropriate fictional
     family activities (morning and afternoon), and dual-diet verified
@@ -353,6 +354,7 @@ def plan_family_day_itinerary(
             ``"upscale"``, or ``"any"``. Defaults to ``"any"``.
         child_age: Age of the child in years (integer from 1 to 17). Defaults
             to ``8``.
+        days: Number of itinerary days (integer from 1 to 7). Defaults to ``1``.
 
     Returns:
         dict[str, Any]: On success (``status == "ok"``), returns ``weather``,
@@ -370,6 +372,7 @@ def plan_family_day_itinerary(
             "child_diet": child_diet,
             "price_tier": price_tier,
             "child_age": child_age,
+            "days": days,
         },
     ):
         try:
@@ -380,9 +383,10 @@ def plan_family_day_itinerary(
                 child_diet=child_diet,
                 price_tier=price_tier,
                 child_age=child_age,
+                days=days,
             )
         except ValidationError as exc:
-            return _validation_error_response(
+            error_resp = _validation_error_response(
                 exc,
                 destination=destination,
                 allowed_fields=[
@@ -393,6 +397,8 @@ def plan_family_day_itinerary(
                     "price_tier",
                 ],
             )
+            error_resp["valid_options"]["days"] = ["1", "2", "3", "4", "5", "6", "7"]
+            return error_resp
 
         weather = _find_weather(request.destination, request.season)
         city_venues, dining_options = _filter_restaurants(
@@ -433,6 +439,7 @@ def plan_family_day_itinerary(
             destination=request.destination,
             season=request.season,
             child_age=request.child_age,
+            days=request.days,
             weather=weather,
             morning_activity=morning_activity,
             afternoon_activity=afternoon_activity,

@@ -15,7 +15,8 @@ Authentication note:
     runtime. Never hardcode API keys in this file or commit a .env file.
 """
 
-from typing import Optional
+import os
+from typing import Any, Optional
 
 from google.adk.agents import LlmAgent, ParallelAgent, SequentialAgent
 from google.adk.apps.app import App
@@ -32,6 +33,7 @@ from .memory.async_memory import after_agent_memory_callback
 from .memory.compaction import build_adk_compaction_config
 from .memory.store import build_adk_session_service
 from .routing import select_model_for_task
+from .secrets import ensure_gemini_api_key
 from .tools import (
     confirm_restaurant_reservation,
     get_traveller_dietary_profile,
@@ -216,17 +218,39 @@ app = App(
 )
 
 
-def build_runner(db_path: Optional[str] = None) -> Runner:
-    """Create an ADK ``Runner`` wired with App compaction and SQLite sessions.
+def build_runner(
+    db_path: Optional[str] = None,
+    *,
+    ensure_api_key: bool = False,
+    secret_client: Optional[Any] = None,
+) -> Runner:
+    """Create an ADK ``Runner`` wired with App compaction, SQLite sessions, and Secret Manager.
+
+    Loads ``GEMINI_API_KEY`` via ``ensure_gemini_api_key()`` when
+    ``USE_SECRET_MANAGER=true`` or when ``ensure_api_key=True`` and
+    ``GEMINI_API_KEY`` is unset, without breaking ``adk web`` imports when no
+    key is set at import time.
 
     Args:
         db_path: Optional SQLite path for ADK session storage. Defaults to
             ``CONCIERGE_DB_PATH`` (or ``concierge_state.db``).
+        ensure_api_key: When ``True``, ensure ``GEMINI_API_KEY`` is loaded if
+            not already present in the environment.
+        secret_client: Optional Secret Manager client for unit tests.
 
     Returns:
         Runner: Configured ADK Runner using ``app`` and a persistent SQLite
         session service (with an automatic in-memory fallback if needed).
     """
+    use_secret_manager = os.getenv("USE_SECRET_MANAGER", "false").strip().lower() in (
+        "true",
+        "1",
+        "yes",
+        "on",
+    )
+    if use_secret_manager or (ensure_api_key and not os.getenv("GEMINI_API_KEY")):
+        ensure_gemini_api_key(secret_client=secret_client)
+
     session_service = build_adk_session_service(db_path=db_path)
     return Runner(app=app, session_service=session_service)
 

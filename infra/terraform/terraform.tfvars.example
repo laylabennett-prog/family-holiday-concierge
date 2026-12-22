@@ -1,0 +1,8 @@
+# Copy to terraform.tfvars locally and replace placeholder values.
+# Never commit terraform.tfvars or real GCP project IDs to git.
+project_id               = "your-sandbox-project-id"
+region                   = "europe-west2"
+service_name             = "family-holiday-concierge"
+image_uri                = "europe-west2-docker.pkg.dev/your-sandbox-project-id/family-holiday-concierge/app:v5"
+gemini_api_key_secret_id = "gemini-api-key"
+state_bucket_name        = "your-sandbox-project-id-concierge-state"
