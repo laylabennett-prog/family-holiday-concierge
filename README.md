@@ -1,18 +1,45 @@
-# Family Holiday Concierge (v1)
+# Family Holiday Concierge (Stage 2 / v2)
 
-A small, friendly Google ADK demo agent that helps families find restaurants catering to both an adult's and a child's dietary preferences (for example, a vegetarian adult and a non-vegetarian child).
+A small, friendly Google ADK multi-agent demo that helps families plan days out and dual-diet meals (for example, a vegetarian adult and a non-vegetarian child) with guardrails and Human-in-the-Loop (HITL) booking approval.
 
-All venues, neighbourhoods, and dishes in v1 are **100% fictional demo data** across three cities: **Lisbon**, **Rome**, and **Edinburgh**.
+All restaurants, dishes, weather forecasts, and activities are **100% fictional demo data** across three cities: **Lisbon**, **Rome**, and **Edinburgh**.
+
+## Agent Team Architecture
+
+```mermaid
+flowchart TD
+    root["root_agent (Coordinator - Pro)"]
+    workflow["holiday_planning_workflow (SequentialAgent)"]
+    research["trip_research_pipeline (ParallelAgent)"]
+    weather["weather_scout_agent (Flash)"]
+    dining["restaurant_scout_agent (Flash)"]
+    planner["itinerary_planner_agent (Pro)"]
+    booking["booking_concierge_agent (Flash + HITL)"]
+
+    root --> workflow
+    root --> booking
+    workflow --> research
+    research --> weather
+    research --> dining
+    research --> planner
+```
+
+## Stage 2 Highlights
+
+- **Strategic model routing (`holiday_concierge/routing.py`):** `select_model_for_task()` routes quick lookups (`weather_lookup`, `restaurant_search`, `booking_stage`) to `gemini-3.5-flash` and complex reasoning (`coordinator`, `itinerary_planning`, or any request with 4+ constraints) to `gemini-3.1-pro-preview`.
+- **Two-step HITL booking flow:** `request_restaurant_reservation_approval` stages a mock reservation in memory (`status: "pending_confirmation"`) with a unique `approval_id` and calls `tool_context.request_confirmation(...)` when available. `confirm_restaurant_reservation` only confirms when `human_approved=True`, supports clean cancellation (`False`), and blocks unknown or replayed IDs.
+- **Guardrails & Policy Plugin (`holiday_concierge/guardrails.py`):** Attaches ADK `before_model_callback`, `after_model_callback`, and `before_tool_callback` (plus a `BasePlugin` wrapper, `ConciergePolicyPlugin`) to block prompt-injection, approval-bypass attempts, and payment card or passport requests.
 
 ## Project Layout
 
-- `holiday_concierge/data.py` — Fictional restaurants in Lisbon, Rome, and Edinburgh (including one meat-only venue in Lisbon to verify vegetarian filtering).
-- `holiday_concierge/schemas.py` — Strict Pydantic v2 models (`extra="forbid"`) for search inputs, restaurant records, and guided error responses.
-- `holiday_concierge/tools.py` — The `search_dual_diet_restaurants` tool with validation and guided error handling.
-- `holiday_concierge/agent.py` — The `root_agent` built with ADK `LlmAgent`, `gemini-3.5-flash`, and British English system instructions.
+- `holiday_concierge/data.py` — Fictional restaurants, seasonal weather, and family activities for Lisbon, Rome, and Edinburgh (including one meat-only venue in Lisbon).
+- `holiday_concierge/schemas.py` — Strict Pydantic v2 models (`extra="forbid"`) and guided `ToolErrorResponse`.
+- `holiday_concierge/tools.py` — Five validated tools (`search_dual_diet_restaurants`, `lookup_synthetic_destination_weather`, `plan_family_day_itinerary`, `request_restaurant_reservation_approval`, `confirm_restaurant_reservation`).
+- `holiday_concierge/routing.py` — Strategic Flash vs Pro model selector.
+- `holiday_concierge/guardrails.py` — ADK input/tool/output guardrails and `ConciergePolicyPlugin`.
+- `holiday_concierge/agent.py` — Multi-agent hierarchy exporting `root_agent`.
 - `holiday_concierge/__init__.py` — Exports `root_agent` for ADK discovery.
-- `requirements.txt` — Python dependencies (`google-adk`, `google-genai`, `pydantic`).
-- `.env.example` — Placeholder environment variables (copy to `.env` locally; never commit real keys).
+- `requirements.txt` & `.env.example` — Dependencies and placeholder environment config (no real keys).
 
 ## Quick Setup
 
@@ -23,20 +50,14 @@ All venues, neighbourhoods, and dishes in v1 are **100% fictional demo data** ac
    .venv/bin/pip install -r requirements.txt
    ```
 
-2. Create your local `.env` file from the template and add your own `GEMINI_API_KEY`:
+2. Copy `.env.example` to `.env` and add your own `GEMINI_API_KEY`:
 
    ```bash
    cp .env.example .env
    ```
 
-3. Run a quick offline tool check (no API key required):
+3. Run locally with ADK when ready:
 
    ```bash
-   .venv/bin/python -c "from holiday_concierge.tools import search_dual_diet_restaurants; print(search_dual_diet_restaurants('Lisbon', 'vegetarian', 'non-vegetarian'))"
-   ```
-
-4. When you are ready to chat with the agent locally via ADK:
-
-   ```bash
-   .venv/bin/adk run holiday_concierge
+   adk web --port 8000 .
    ```

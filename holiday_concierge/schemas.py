@@ -1,7 +1,7 @@
-"""Strict Pydantic v2 data models for the Family Holiday Concierge (v1).
+"""Strict Pydantic v2 data models for the Family Holiday Concierge (v1 + Stage 2).
 
-These models validate search inputs, structure our fictional restaurant data,
-and produce predictable guided error responses instead of crashing.
+Every model uses ``extra="forbid"`` and ``strict=True`` so unexpected fields or
+wrong types are rejected cleanly and converted into guided error responses.
 """
 
 from typing import Literal
@@ -13,10 +13,39 @@ DietPreference = Literal["vegetarian", "vegan", "non_vegetarian", "any"]
 RestaurantDiet = Literal["vegetarian", "vegan", "non_vegetarian"]
 PriceTier = Literal["budget", "moderate", "upscale", "any"]
 RestaurantPriceTier = Literal["budget", "moderate", "upscale"]
+Season = Literal["spring", "summer", "autumn", "winter"]
+RainChance = Literal["low", "moderate", "high"]
+ActivitySetting = Literal["indoor", "outdoor", "mixed"]
+ReservationStatus = Literal["pending_confirmation", "confirmed", "cancelled"]
 
 SUPPORTED_CITIES: tuple[str, ...] = ("lisbon", "rome", "edinburgh")
 SUPPORTED_DIETS: tuple[str, ...] = ("vegetarian", "vegan", "non_vegetarian", "any")
 SUPPORTED_PRICE_TIERS: tuple[str, ...] = ("budget", "moderate", "upscale", "any")
+SUPPORTED_SEASONS: tuple[str, ...] = ("spring", "summer", "autumn", "winter")
+
+
+def _normalise_simple_text(value: object) -> object:
+    """Trim whitespace and lowercase string inputs while keeping strict type checks."""
+    if isinstance(value, str):
+        return value.strip().lower()
+    return value
+
+
+def _normalise_diet_text(value: object) -> object:
+    """Accept natural spacing or hyphens such as 'non-vegetarian'."""
+    if isinstance(value, str):
+        return value.strip().lower().replace("-", "_").replace(" ", "_")
+    return value
+
+
+def _strip_only(value: object) -> object:
+    """Trim outer whitespace while preserving original casing."""
+    if isinstance(value, str):
+        return value.strip()
+    return value
+
+
+# --- v1 Restaurant Search Models ---
 
 
 class RestaurantSearchRequest(BaseModel):
@@ -43,23 +72,17 @@ class RestaurantSearchRequest(BaseModel):
 
     @field_validator("destination", "price_tier", mode="before")
     @classmethod
-    def _normalise_simple_text(cls, value: object) -> object:
-        """Trim whitespace and lowercase string inputs while keeping strict type checks."""
-        if isinstance(value, str):
-            return value.strip().lower()
-        return value
+    def _clean_text(cls, value: object) -> object:
+        return _normalise_simple_text(value)
 
     @field_validator("adult_diet", "child_diet", mode="before")
     @classmethod
-    def _normalise_diet_text(cls, value: object) -> object:
-        """Accept natural spacing or hyphens such as 'non-vegetarian'."""
-        if isinstance(value, str):
-            return value.strip().lower().replace("-", "_").replace(" ", "_")
-        return value
+    def _clean_diet(cls, value: object) -> object:
+        return _normalise_diet_text(value)
 
 
 class Restaurant(BaseModel):
-    """A single fictional restaurant record in the v1 directory."""
+    """A single fictional restaurant record in the demo directory."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -86,6 +109,253 @@ class RestaurantSearchSuccess(BaseModel):
     price_tier: PriceTier
     total_matches: int
     restaurants: list[Restaurant]
+
+
+# --- Stage 2 Weather, Activity & Itinerary Models ---
+
+
+class WeatherLookupRequest(BaseModel):
+    """Validated inputs for looking up fictional seasonal destination weather."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    destination: SupportedCity = Field(
+        ...,
+        description="Holiday city: lisbon, rome, or edinburgh.",
+    )
+    season: Season = Field(
+        ...,
+        description="Travel season: spring, summer, autumn, or winter.",
+    )
+
+    @field_validator("destination", "season", mode="before")
+    @classmethod
+    def _clean_text(cls, value: object) -> object:
+        return _normalise_simple_text(value)
+
+
+class SeasonalWeather(BaseModel):
+    """A fictional seasonal weather outlook for a supported city."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    city: SupportedCity
+    season: Season
+    avg_high_c: int
+    avg_low_c: int
+    rain_chance: RainChance
+    summary: str
+    packing_tip: str
+
+
+class WeatherLookupSuccess(BaseModel):
+    """Structured response returned when seasonal weather is found."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    status: Literal["ok"] = "ok"
+    weather: SeasonalWeather
+
+
+class FamilyActivity(BaseModel):
+    """A fictional family-friendly activity in a supported city."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    name: str
+    city: SupportedCity
+    neighbourhood: str
+    setting: ActivitySetting
+    ideal_seasons: list[Season]
+    recommended_ages: str
+    description: str
+
+
+class ItineraryPlanRequest(BaseModel):
+    """Validated inputs for building a fictional family day itinerary."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    destination: SupportedCity = Field(
+        ...,
+        description="Holiday city: lisbon, rome, or edinburgh.",
+    )
+    season: Season = Field(
+        ...,
+        description="Travel season: spring, summer, autumn, or winter.",
+    )
+    adult_diet: DietPreference = Field(
+        ...,
+        description="Adult dietary preference: vegetarian, vegan, non_vegetarian, or any.",
+    )
+    child_diet: DietPreference = Field(
+        ...,
+        description="Child dietary preference: vegetarian, vegan, non_vegetarian, or any.",
+    )
+    price_tier: PriceTier = Field(
+        default="any",
+        description="Preferred restaurant price tier: budget, moderate, upscale, or any.",
+    )
+    child_age: int = Field(
+        default=8,
+        ge=1,
+        le=17,
+        description="Age of the child in years (1 to 17).",
+    )
+
+    @field_validator("destination", "season", "price_tier", mode="before")
+    @classmethod
+    def _clean_text(cls, value: object) -> object:
+        return _normalise_simple_text(value)
+
+    @field_validator("adult_diet", "child_diet", mode="before")
+    @classmethod
+    def _clean_diet(cls, value: object) -> object:
+        return _normalise_diet_text(value)
+
+
+class ItineraryPlanSuccess(BaseModel):
+    """Structured fictional one-day family itinerary combining weather, activities, and dining."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    status: Literal["ok"] = "ok"
+    destination: SupportedCity
+    season: Season
+    child_age: int
+    weather: SeasonalWeather
+    morning_activity: FamilyActivity
+    afternoon_activity: FamilyActivity
+    dining_options: list[Restaurant]
+
+
+# --- Stage 2 Human-in-the-Loop (HITL) Booking Models ---
+
+
+class ReservationApprovalRequest(BaseModel):
+    """Validated inputs for staging a mock restaurant booking awaiting human approval."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    destination: SupportedCity = Field(
+        ...,
+        description="Holiday city: lisbon, rome, or edinburgh.",
+    )
+    restaurant_name: str = Field(
+        ...,
+        min_length=1,
+        description="Exact name of a fictional restaurant in that city.",
+    )
+    party_size: int = Field(
+        ...,
+        ge=1,
+        le=12,
+        description="Total guests in the family party (1 to 12).",
+    )
+    requested_date: str = Field(
+        ...,
+        min_length=1,
+        description="Requested booking date (for example '2027-04-12').",
+    )
+    requested_time: str = Field(
+        ...,
+        min_length=1,
+        description="Requested booking time (for example '18:00').",
+    )
+    adult_diet: DietPreference = Field(
+        default="vegetarian",
+        description="Adult dietary preference to verify against the venue.",
+    )
+    child_diet: DietPreference = Field(
+        default="non_vegetarian",
+        description="Child dietary preference to verify against the venue.",
+    )
+    special_notes: str = Field(
+        default="",
+        description="Optional non-sensitive dining note (such as high chair needed).",
+    )
+
+    @field_validator("destination", mode="before")
+    @classmethod
+    def _clean_city(cls, value: object) -> object:
+        return _normalise_simple_text(value)
+
+    @field_validator("adult_diet", "child_diet", mode="before")
+    @classmethod
+    def _clean_diet(cls, value: object) -> object:
+        return _normalise_diet_text(value)
+
+    @field_validator("restaurant_name", "requested_date", "requested_time", "special_notes", mode="before")
+    @classmethod
+    def _clean_free_text(cls, value: object) -> object:
+        return _strip_only(value)
+
+
+class PendingReservation(BaseModel):
+    """In-memory mock reservation record tracked by approval_id."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    approval_id: str
+    status: ReservationStatus
+    destination: SupportedCity
+    restaurant_name: str
+    party_size: int
+    requested_date: str
+    requested_time: str
+    adult_diet: DietPreference
+    child_diet: DietPreference
+    special_notes: str
+
+
+class ReservationApprovalStaged(BaseModel):
+    """Structured response returned after staging a mock booking for human confirmation."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    status: Literal["pending_confirmation"] = "pending_confirmation"
+    approval_id: str
+    confirmation_requested_via_adk: bool
+    message: str
+    next_step: str
+    reservation: PendingReservation
+
+
+class ReservationConfirmationRequest(BaseModel):
+    """Validated inputs for confirming or cancelling a staged mock reservation."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    approval_id: str = Field(
+        ...,
+        min_length=1,
+        description="Approval ID returned by request_restaurant_reservation_approval.",
+    )
+    human_approved: bool = Field(
+        ...,
+        description="Must be True only after explicit human approval, or False to cancel.",
+    )
+
+    @field_validator("approval_id", mode="before")
+    @classmethod
+    def _clean_approval_id(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().upper()
+        return value
+
+
+class ReservationConfirmationResult(BaseModel):
+    """Final status returned once a pending booking is confirmed or cancelled."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    status: Literal["confirmed", "cancelled"]
+    approval_id: str
+    message: str
+    reservation: PendingReservation
+
+
+# --- Shared Guided Error Model ---
 
 
 class ToolErrorResponse(BaseModel):

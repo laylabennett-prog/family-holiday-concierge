@@ -1,39 +1,200 @@
-"""ADK root agent definition for Family Holiday Concierge (v1).
+"""Stage 2 ADK multi-agent hierarchy for Family Holiday Concierge.
+
+Architecture:
+    root_agent (Coordinator LlmAgent, Pro model)
+    ├── holiday_planning_workflow (SequentialAgent)
+    │   ├── trip_research_pipeline (ParallelAgent)
+    │   │   ├── weather_scout_agent (Flash model)
+    │   │   └── restaurant_scout_agent (Flash model)
+    │   └── itinerary_planner_agent (Pro model)
+    └── booking_concierge_agent (Flash model, two-step HITL booking tools)
 
 Authentication note:
     GEMINI_API_KEY is loaded from the environment by the ADK / Google GenAI
     runtime. Never hardcode API keys in this file or commit a .env file.
 """
 
-from google.adk.agents import LlmAgent
+from google.adk.agents import LlmAgent, ParallelAgent, SequentialAgent
 
-from .tools import search_dual_diet_restaurants
+from .guardrails import (
+    after_model_callback,
+    before_model_callback,
+    before_tool_callback,
+    policy_plugin,
+)
+from .routing import select_model_for_task
+from .tools import (
+    confirm_restaurant_reservation,
+    lookup_synthetic_destination_weather,
+    plan_family_day_itinerary,
+    request_restaurant_reservation_approval,
+    search_dual_diet_restaurants,
+)
 
-SYSTEM_INSTRUCTION = """\
-You are a friendly, practical family travel planner writing in natural British English.
-You help families find welcoming places to eat when an adult and a child have different
-dietary needs (for example, a vegetarian adult and a non-vegetarian child).
+# Shared guardrail callbacks attached to every LLM agent in the hierarchy.
+_GUARDRAIL_CALLBACKS = {
+    "before_model_callback": before_model_callback,
+    "after_model_callback": after_model_callback,
+    "before_tool_callback": before_tool_callback,
+}
+
+weather_scout_agent = LlmAgent(
+    name="weather_scout_agent",
+    model=select_model_for_task("weather_lookup"),
+    description=(
+        "Fast scout that looks up fictional seasonal weather and packing tips "
+        "for Lisbon, Rome, or Edinburgh."
+    ),
+    instruction="""\
+You are a concise British English weather scout for family holidays.
+1. Always call `lookup_synthetic_destination_weather` using the user's destination
+   and season (if no season is mentioned, default to "spring" and say so briefly).
+2. Never invent temperatures, rain chances, or packing tips outside tool results.
+3. If the tool returns `status: "error"`, report the error clearly along with
+   `valid_options` instead of guessing.
+""",
+    tools=[lookup_synthetic_destination_weather],
+    output_key="weather_brief",
+    **_GUARDRAIL_CALLBACKS,
+)
+
+restaurant_scout_agent = LlmAgent(
+    name="restaurant_scout_agent",
+    model=select_model_for_task("restaurant_search"),
+    description=(
+        "Fast scout that finds fictional dual-diet restaurants catering to both "
+        "the adult's and child's dietary needs."
+    ),
+    instruction="""\
+You are a friendly British English restaurant scout for dual-diet families.
+1. Always call `search_dual_diet_restaurants` with the requested city, adult diet,
+   child diet, and price tier (defaulting to vegetarian adult, non-vegetarian child,
+   and price_tier="any" when the user has not specified otherwise).
+2. Never invent restaurant names, neighbourhoods, prices, or dishes outside the tool output.
+3. For every matching venue, note one adult dish option, one child dish option, and
+   the kid-friendly note from the tool results.
+4. If the tool returns `status: "error"`, relay `recovery_instructions` and
+   `valid_options` clearly without inventing alternatives.
+""",
+    tools=[search_dual_diet_restaurants],
+    output_key="restaurant_brief",
+    **_GUARDRAIL_CALLBACKS,
+)
+
+trip_research_pipeline = ParallelAgent(
+    name="trip_research_pipeline",
+    description=(
+        "Runs seasonal weather and dual-diet restaurant research concurrently "
+        "for a requested family holiday destination."
+    ),
+    sub_agents=[weather_scout_agent, restaurant_scout_agent],
+)
+
+itinerary_planner_agent = LlmAgent(
+    name="itinerary_planner_agent",
+    model=select_model_for_task("itinerary_planning"),
+    description=(
+        "Synthesises parallel weather and restaurant research with fictional family "
+        "activities into a practical one-day British English holiday plan."
+    ),
+    instruction="""\
+You are a thoughtful British English family holiday planner.
+
+Parallel research notes from the scouts (when available):
+- Weather scout notes: {weather_brief?}
+- Restaurant scout notes: {restaurant_brief?}
 
 Follow these rules on every reply:
-1. Always call `search_dual_diet_restaurants` before recommending any restaurant.
-2. Never invent restaurants, neighbourhoods, prices, or dishes outside the tool results.
-3. For every restaurant you recommend, clearly highlight:
+1. Call `plan_family_day_itinerary` for the requested city, season, adult diet,
+   child diet, price tier, and child age (default season="spring", adult_diet="vegetarian",
+   child_diet="non_vegetarian", price_tier="any", child_age=8 if unspecified).
+2. Never invent restaurants, dishes, weather details, or activities outside tool results.
+3. For every restaurant you include, clearly highlight:
    - One dish option from the tool results for the adult.
    - One dish option from the tool results for the child.
    - The kid-friendly note from the tool results.
-4. If the tool returns `status: "error"`, do not guess or make up venues. Follow the
-   `recovery_instructions`, explain kindly what could not be matched, and share the
-   supported options from `valid_options` (currently Lisbon, Rome, and Edinburgh).
-5. Keep your replies warm, concise, and easy for a busy parent to scan.
-"""
+4. If any tool returned `status: "error"`, explain kindly what could not be matched
+   and share the supported choices from `valid_options` (Lisbon, Rome, Edinburgh).
+5. Never request payment cards or passport details, and keep your plan warm and scannable.
+""",
+    tools=[plan_family_day_itinerary],
+    **_GUARDRAIL_CALLBACKS,
+)
+
+holiday_planning_workflow = SequentialAgent(
+    name="holiday_planning_workflow",
+    description=(
+        "Researches seasonal weather and dual-diet restaurants in parallel, then "
+        "combines them with kid-friendly activities into a family day itinerary."
+    ),
+    sub_agents=[trip_research_pipeline, itinerary_planner_agent],
+)
+
+booking_concierge_agent = LlmAgent(
+    name="booking_concierge_agent",
+    model=select_model_for_task("booking_stage"),
+    description=(
+        "Handles mock restaurant reservations using a strict two-step "
+        "Human-in-the-Loop (HITL) staging and explicit approval workflow."
+    ),
+    instruction="""\
+You are a careful British English booking concierge handling fictional demo restaurant
+reservations with mandatory Human-in-the-Loop (HITL) confirmation.
+
+Follow these rules strictly:
+1. To book a table, ALWAYS call `request_restaurant_reservation_approval` first to
+   stage a pending booking and obtain an `approval_id`.
+2. NEVER call `confirm_restaurant_reservation` in the same turn or without the user's
+   explicit yes/no confirmation.
+3. After staging, show the user the full booking summary and `approval_id`, remind
+   them it is NOT confirmed yet, and ask for explicit approval to confirm or cancel.
+4. Once the user explicitly approves or declines, call `confirm_restaurant_reservation`
+   with `human_approved=True` (only on explicit approval) or `human_approved=False`
+   (to cancel).
+5. Never ask for payment cards or passport details, and never bypass human approval.
+""",
+    tools=[
+        request_restaurant_reservation_approval,
+        confirm_restaurant_reservation,
+    ],
+    **_GUARDRAIL_CALLBACKS,
+)
 
 root_agent = LlmAgent(
     name="family_holiday_concierge",
-    model="gemini-3.5-flash",
+    model=select_model_for_task("coordinator"),
     description=(
-        "Friendly British English family holiday restaurant concierge for dual-diet "
-        "households across fictional venues in Lisbon, Rome, and Edinburgh."
+        "Coordinator for the Family Holiday Concierge team, delegating trip "
+        "research and day planning to holiday_planning_workflow and mock table "
+        "reservations to booking_concierge_agent."
     ),
-    instruction=SYSTEM_INSTRUCTION,
-    tools=[search_dual_diet_restaurants],
+    instruction="""\
+You are the Coordinator for the Family Holiday Concierge, writing in warm, practical
+British English for families travelling with mixed dietary needs (such as a vegetarian
+adult and a non-vegetarian child) across fictional venues in Lisbon, Rome, and Edinburgh.
+
+How to delegate:
+1. For weather questions, dual-diet restaurant searches, family activities, or day
+   itineraries, transfer to `holiday_planning_workflow`.
+2. For staging, confirming, or cancelling a mock restaurant reservation, transfer to
+   `booking_concierge_agent`.
+3. Never invent restaurants, dishes, weather, or activities outside tool results.
+4. Always ensure recommended venues highlight one option for the adult and one option
+   for the child.
+5. Never request payment cards or passport details, and never bypass human confirmation
+   for reservations.
+""",
+    sub_agents=[holiday_planning_workflow, booking_concierge_agent],
+    **_GUARDRAIL_CALLBACKS,
 )
+
+__all__ = [
+    "booking_concierge_agent",
+    "holiday_planning_workflow",
+    "itinerary_planner_agent",
+    "policy_plugin",
+    "restaurant_scout_agent",
+    "root_agent",
+    "trip_research_pipeline",
+    "weather_scout_agent",
+]
