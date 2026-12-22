@@ -1,20 +1,25 @@
-"""Stage 2 ADK multi-agent hierarchy for Family Holiday Concierge.
+"""Stage 3 ADK multi-agent hierarchy, compaction App, and Runner factory.
 
 Architecture:
-    root_agent (Coordinator LlmAgent, Pro model)
-    ├── holiday_planning_workflow (SequentialAgent)
-    │   ├── trip_research_pipeline (ParallelAgent)
-    │   │   ├── weather_scout_agent (Flash model)
-    │   │   └── restaurant_scout_agent (Flash model)
-    │   └── itinerary_planner_agent (Pro model)
-    └── booking_concierge_agent (Flash model, two-step HITL booking tools)
+    app (ADK App with EventsCompactionConfig + ConciergePolicyPlugin)
+    └── root_agent (Coordinator LlmAgent, Pro model + profile tools + async memory hook)
+        ├── holiday_planning_workflow (SequentialAgent)
+        │   ├── trip_research_pipeline (ParallelAgent)
+        │   │   ├── weather_scout_agent (Flash model)
+        │   │   └── restaurant_scout_agent (Flash model)
+        │   └── itinerary_planner_agent (Pro model)
+        └── booking_concierge_agent (Flash model, persistent HITL booking tools)
 
 Authentication note:
     GEMINI_API_KEY is loaded from the environment by the ADK / Google GenAI
     runtime. Never hardcode API keys in this file or commit a .env file.
 """
 
+from typing import Optional
+
 from google.adk.agents import LlmAgent, ParallelAgent, SequentialAgent
+from google.adk.apps.app import App
+from google.adk.runners import Runner
 
 from .guardrails import (
     after_model_callback,
@@ -22,12 +27,17 @@ from .guardrails import (
     before_tool_callback,
     policy_plugin,
 )
+from .memory.async_memory import after_agent_memory_callback
+from .memory.compaction import build_adk_compaction_config
+from .memory.store import build_adk_session_service
 from .routing import select_model_for_task
 from .tools import (
     confirm_restaurant_reservation,
+    get_traveller_dietary_profile,
     lookup_synthetic_destination_weather,
     plan_family_day_itinerary,
     request_restaurant_reservation_approval,
+    save_traveller_dietary_profile,
     search_dual_diet_restaurants,
 )
 
@@ -164,32 +174,65 @@ root_agent = LlmAgent(
     name="family_holiday_concierge",
     model=select_model_for_task("coordinator"),
     description=(
-        "Coordinator for the Family Holiday Concierge team, delegating trip "
-        "research and day planning to holiday_planning_workflow and mock table "
-        "reservations to booking_concierge_agent."
+        "Coordinator for the Family Holiday Concierge team, managing saved "
+        "pseudonymous dietary profiles and delegating trip planning or HITL "
+        "mock bookings to specialist sub-agents."
     ),
     instruction="""\
 You are the Coordinator for the Family Holiday Concierge, writing in warm, practical
 British English for families travelling with mixed dietary needs (such as a vegetarian
 adult and a non-vegetarian child) across fictional venues in Lisbon, Rome, and Edinburgh.
 
-How to delegate:
-1. For weather questions, dual-diet restaurant searches, family activities, or day
+How to help families:
+1. Use `save_traveller_dietary_profile` and `get_traveller_dietary_profile` when a
+   family wants to save or recall preferences under a pseudonymous ID (such as
+   'family-01'). Never accept email addresses or spaces as a user_id.
+2. For weather questions, dual-diet restaurant searches, family activities, or day
    itineraries, transfer to `holiday_planning_workflow`.
-2. For staging, confirming, or cancelling a mock restaurant reservation, transfer to
+3. For staging, confirming, or cancelling a mock restaurant reservation, transfer to
    `booking_concierge_agent`.
-3. Never invent restaurants, dishes, weather, or activities outside tool results.
-4. Always ensure recommended venues highlight one option for the adult and one option
+4. Never invent restaurants, dishes, weather, or activities outside tool results.
+5. Always ensure recommended venues highlight one option for the adult and one option
    for the child.
-5. Never request payment cards or passport details, and never bypass human confirmation
+6. Never request payment cards or passport details, and never bypass human confirmation
    for reservations.
 """,
+    tools=[
+        save_traveller_dietary_profile,
+        get_traveller_dietary_profile,
+    ],
     sub_agents=[holiday_planning_workflow, booking_concierge_agent],
+    after_agent_callback=after_agent_memory_callback,
     **_GUARDRAIL_CALLBACKS,
 )
 
+app = App(
+    name="holiday_concierge",
+    root_agent=root_agent,
+    events_compaction_config=build_adk_compaction_config(),
+    plugins=[policy_plugin],
+)
+
+
+def build_runner(db_path: Optional[str] = None) -> Runner:
+    """Create an ADK ``Runner`` wired with App compaction and SQLite sessions.
+
+    Args:
+        db_path: Optional SQLite path for ADK session storage. Defaults to
+            ``CONCIERGE_DB_PATH`` (or ``concierge_state.db``).
+
+    Returns:
+        Runner: Configured ADK Runner using ``app`` and a persistent SQLite
+        session service (with an automatic in-memory fallback if needed).
+    """
+    session_service = build_adk_session_service(db_path=db_path)
+    return Runner(app=app, session_service=session_service)
+
+
 __all__ = [
+    "app",
     "booking_concierge_agent",
+    "build_runner",
     "holiday_planning_workflow",
     "itinerary_planner_agent",
     "policy_plugin",

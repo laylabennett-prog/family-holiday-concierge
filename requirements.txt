@@ -1,3 +1,4 @@
 google-adk
 google-genai
 pydantic>=2,<3
+aiosqlite

@@ -1,4 +1,4 @@
-"""Tools exposed to the Family Holiday Concierge ADK agent team (v1 + Stage 2)."""
+"""Tools exposed to the Family Holiday Concierge ADK agent team (v1 + Stage 2 + Stage 3)."""
 
 import uuid
 from typing import Any, Optional
@@ -7,9 +7,11 @@ from google.adk.tools import ToolContext
 from pydantic import ValidationError
 
 from .data import FICTIONAL_ACTIVITIES, FICTIONAL_RESTAURANTS, FICTIONAL_WEATHER
+from .memory.store import get_state_store
 from .schemas import (
     SUPPORTED_CITIES,
     SUPPORTED_DIETS,
+    SUPPORTED_PACES,
     SUPPORTED_PRICE_TIERS,
     SUPPORTED_SEASONS,
     FamilyActivity,
@@ -25,17 +27,17 @@ from .schemas import (
     RestaurantSearchSuccess,
     SeasonalWeather,
     ToolErrorResponse,
+    TravellerDietaryProfile,
+    TravellerProfileLookupRequest,
+    TravellerProfileResponse,
     WeatherLookupRequest,
     WeatherLookupSuccess,
 )
 
-# Strictly in-memory mock booking store for Stage 2 (no database persistence yet).
-_PENDING_RESERVATIONS: dict[str, PendingReservation] = {}
-
 
 def reset_pending_reservations() -> None:
-    """Clear the in-memory mock reservation store (useful between test runs)."""
-    _PENDING_RESERVATIONS.clear()
+    """Clear stored mock reservation approvals (useful between isolated test runs)."""
+    get_state_store().clear_reservation_approvals()
 
 
 def _base_valid_options() -> dict[str, list[str]]:
@@ -46,6 +48,7 @@ def _base_valid_options() -> dict[str, list[str]]:
         "child_diet": list(SUPPORTED_DIETS),
         "price_tier": list(SUPPORTED_PRICE_TIERS),
         "season": list(SUPPORTED_SEASONS),
+        "pace": list(SUPPORTED_PACES),
     }
 
 
@@ -74,6 +77,21 @@ def _validation_error_response(
             recovery_instructions=(
                 "Let the user know which fictional cities are supported, or retry "
                 "using one of the cities in valid_options['destination']."
+            ),
+            valid_options=valid_options,
+        ).model_dump()
+
+    if "user_id" in failed_fields:
+        valid_options["user_id_examples"] = ["family-01", "traveller_02"]
+        return ToolErrorResponse(
+            error_code="INVALID_USER_ID",
+            message=(
+                "The user_id must be a pseudonymous identifier without email "
+                "addresses or spaces (for example 'family-01')."
+            ),
+            recovery_instructions=(
+                "Ask the user to pick a short pseudonymous ID containing only "
+                "letters, numbers, hyphens, or underscores, then retry."
             ),
             valid_options=valid_options,
         ).model_dump()
@@ -131,13 +149,11 @@ def _pick_activities_for_weather(
         if activity.city == destination and season in activity.ideal_seasons
     ]
     if weather.rain_chance == "high" or season == "winter":
-        # Prefer cosy indoor options first when rain is likely.
         ordered = sorted(
             city_activities,
             key=lambda item: (0 if item.setting == "indoor" else 1, item.name),
         )
     else:
-        # Pair an outdoor/mixed morning stop with an indoor afternoon breather.
         ordered = sorted(
             city_activities,
             key=lambda item: (
@@ -410,14 +426,14 @@ def request_restaurant_reservation_approval(
     special_notes: str = "",
     tool_context: Optional[ToolContext] = None,
 ) -> dict[str, Any]:
-    """Stage a mock restaurant booking in memory and request human approval.
+    """Stage a mock restaurant booking in persistent SQLite storage and request human approval.
 
     This tool NEVER confirms a reservation on its own. It validates the booking
     details strictly with Pydantic v2, verifies that the fictional restaurant
-    exists in ``destination`` and supports both requested diets, stores a
-    pending reservation under a fresh ``approval_id``, and invokes
-    ``tool_context.request_confirmation(...)`` when running inside an ADK tool
-    context that supports confirmation.
+    exists in ``destination`` and supports both requested diets, persists a
+    pending reservation in ``ConciergeStateStore`` under a fresh ``approval_id``,
+    and invokes ``tool_context.request_confirmation(...)`` when running inside
+    an ADK tool context that supports confirmation.
 
     Args:
         destination: Holiday city (case-insensitive): ``"lisbon"``, ``"rome"``,
@@ -521,7 +537,7 @@ def request_restaurant_reservation_approval(
         child_diet=request.child_diet,
         special_notes=request.special_notes,
     )
-    _PENDING_RESERVATIONS[approval_id] = reservation
+    get_state_store().save_reservation_approval(reservation)
 
     confirmation_requested = False
     if tool_context is not None and hasattr(tool_context, "request_confirmation"):
@@ -561,12 +577,12 @@ def confirm_restaurant_reservation(
     approval_id: str,
     human_approved: bool,
 ) -> dict[str, Any]:
-    """Confirm or cancel a staged mock restaurant booking after explicit human input.
+    """Confirm or cancel a persisted mock restaurant booking after explicit human input.
 
     Only confirms when ``human_approved`` is strictly ``True`` for an existing
-    ``pending_confirmation`` booking. Cancels cleanly when ``human_approved``
-    is ``False``, and rejects unknown or already-processed approval IDs so a
-    booking cannot be replayed.
+    ``pending_confirmation`` booking stored in ``ConciergeStateStore``. Cancels
+    cleanly when ``human_approved`` is ``False``, and rejects unknown or
+    already-processed approval IDs so a booking cannot be replayed.
 
     Args:
         approval_id: The unique ID returned by
@@ -591,13 +607,9 @@ def confirm_restaurant_reservation(
     except ValidationError as exc:
         return _validation_error_response(exc, allowed_fields=[])
 
-    existing = _PENDING_RESERVATIONS.get(request.approval_id)
+    store = get_state_store()
+    existing = store.get_reservation_approval(request.approval_id)
     if existing is None:
-        pending_ids = sorted(
-            key
-            for key, record in _PENDING_RESERVATIONS.items()
-            if record.status == "pending_confirmation"
-        )
         return ToolErrorResponse(
             error_code="UNKNOWN_APPROVAL_ID",
             message=f"No staged reservation was found with approval_id '{request.approval_id}'.",
@@ -605,7 +617,7 @@ def confirm_restaurant_reservation(
                 "Stage a booking first with request_restaurant_reservation_approval "
                 "or verify the exact approval_id with the user."
             ),
-            valid_options={"pending_approval_ids": pending_ids},
+            valid_options={"pending_approval_ids": store.list_pending_approval_ids()},
         ).model_dump()
 
     if existing.status != "pending_confirmation":
@@ -623,8 +635,8 @@ def confirm_restaurant_reservation(
         ).model_dump()
 
     new_status = "confirmed" if request.human_approved else "cancelled"
-    updated = existing.model_copy(update={"status": new_status})
-    _PENDING_RESERVATIONS[request.approval_id] = updated
+    updated = store.update_reservation_status(request.approval_id, new_status)
+    assert updated is not None
 
     if new_status == "confirmed":
         message = (
@@ -643,4 +655,105 @@ def confirm_restaurant_reservation(
         approval_id=request.approval_id,
         message=message,
         reservation=updated,
+    ).model_dump()
+
+
+def save_traveller_dietary_profile(
+    user_id: str,
+    adult_diet: str,
+    child_diet: str,
+    allergies: Optional[list[str]] = None,
+    pace: str = "balanced",
+    favourite_cuisines: Optional[list[str]] = None,
+) -> dict[str, Any]:
+    """Save a pseudonymous family dietary and travel-pace profile to SQLite.
+
+    Stores reusable family preferences across sessions without storing personal
+    contact details. Rejects email addresses or spaces in ``user_id`` with a
+    guided error response.
+
+    Args:
+        user_id: Pseudonymous family identifier with no emails or spaces (for
+            example ``"family-01"``).
+        adult_diet: Adult dietary preference: ``"vegetarian"``, ``"vegan"``,
+            ``"non_vegetarian"``, or ``"any"``.
+        child_diet: Child dietary preference: ``"vegetarian"``, ``"vegan"``,
+            ``"non_vegetarian"``, or ``"any"``.
+        allergies: Optional list of allergies to note (for example
+            ``["peanuts"]``). Defaults to an empty list.
+        pace: Preferred family travel pace: ``"relaxed"``, ``"balanced"``, or
+            ``"active"``. Defaults to ``"balanced"``.
+        favourite_cuisines: Optional list of favourite cuisines (for example
+            ``["italian", "portuguese"]``). Defaults to an empty list.
+
+    Returns:
+        dict[str, Any]: On success (``status == "ok"``), returns ``message`` and
+        the persisted ``profile``. If ``user_id`` is an email/contains spaces or
+        any preference is invalid, returns a guided ``ToolErrorResponse`` dict.
+    """
+    try:
+        profile = TravellerDietaryProfile(
+            user_id=user_id,
+            adult_diet=adult_diet,
+            child_diet=child_diet,
+            allergies=[] if allergies is None else allergies,
+            pace=pace,
+            favourite_cuisines=[] if favourite_cuisines is None else favourite_cuisines,
+        )
+    except ValidationError as exc:
+        return _validation_error_response(
+            exc,
+            allowed_fields=["adult_diet", "child_diet", "pace"],
+        )
+
+    saved = get_state_store().save_traveller_profile(profile)
+    return TravellerProfileResponse(
+        message=f"Saved dietary profile for pseudonymous family ID '{saved.user_id}'.",
+        profile=saved,
+    ).model_dump()
+
+
+def get_traveller_dietary_profile(
+    user_id: str,
+) -> dict[str, Any]:
+    """Retrieve a saved pseudonymous family dietary profile from SQLite.
+
+    Validates ``user_id`` strictly (rejecting emails or spaces) and returns the
+    saved profile, or a guided ``PROFILE_NOT_FOUND`` error if none has been
+    saved yet.
+
+    Args:
+        user_id: Pseudonymous family identifier without emails or spaces (for
+            example ``"family-01"``).
+
+    Returns:
+        dict[str, Any]: On success (``status == "ok"``), returns ``message`` and
+        the saved ``profile``. If ``user_id`` is invalid or no profile exists,
+        returns a guided ``ToolErrorResponse`` dictionary (``INVALID_USER_ID``
+        or ``PROFILE_NOT_FOUND``).
+    """
+    try:
+        request = TravellerProfileLookupRequest(user_id=user_id)
+    except ValidationError as exc:
+        return _validation_error_response(exc, allowed_fields=[])
+
+    profile = get_state_store().get_traveller_profile(request.user_id)
+    if profile is None:
+        return ToolErrorResponse(
+            error_code="PROFILE_NOT_FOUND",
+            message=f"No saved dietary profile was found for '{request.user_id}'.",
+            recovery_instructions=(
+                "Ask the user for their adult diet, child diet, allergies, travel "
+                "pace, and favourite cuisines, then call save_traveller_dietary_profile."
+            ),
+            valid_options={
+                "adult_diet": list(SUPPORTED_DIETS),
+                "child_diet": list(SUPPORTED_DIETS),
+                "pace": list(SUPPORTED_PACES),
+            },
+        ).model_dump()
+
+    return TravellerProfileResponse(
+        message=f"Loaded saved dietary profile for '{profile.user_id}'.",
+        profile=profile,
     ).model_dump()

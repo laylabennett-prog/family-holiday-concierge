@@ -4,6 +4,7 @@ Every model uses ``extra="forbid"`` and ``strict=True`` so unexpected fields or
 wrong types are rejected cleanly and converted into guided error responses.
 """
 
+import re
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -17,11 +18,15 @@ Season = Literal["spring", "summer", "autumn", "winter"]
 RainChance = Literal["low", "moderate", "high"]
 ActivitySetting = Literal["indoor", "outdoor", "mixed"]
 ReservationStatus = Literal["pending_confirmation", "confirmed", "cancelled"]
+TravelPace = Literal["relaxed", "balanced", "active"]
 
 SUPPORTED_CITIES: tuple[str, ...] = ("lisbon", "rome", "edinburgh")
 SUPPORTED_DIETS: tuple[str, ...] = ("vegetarian", "vegan", "non_vegetarian", "any")
 SUPPORTED_PRICE_TIERS: tuple[str, ...] = ("budget", "moderate", "upscale", "any")
 SUPPORTED_SEASONS: tuple[str, ...] = ("spring", "summer", "autumn", "winter")
+SUPPORTED_PACES: tuple[str, ...] = ("relaxed", "balanced", "active")
+
+_PSEUDONYMOUS_USER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{1,39}$")
 
 
 def _normalise_simple_text(value: object) -> object:
@@ -353,6 +358,113 @@ class ReservationConfirmationResult(BaseModel):
     approval_id: str
     message: str
     reservation: PendingReservation
+
+
+# --- Stage 3 Persistent Traveller Dietary Profile Models ---
+
+
+def _validate_pseudonymous_user_id(value: object) -> object:
+    """Allow short pseudonymous IDs like 'family-01'; reject emails and spaces."""
+    if not isinstance(value, str):
+        return value
+    if "@" in value or any(ch.isspace() for ch in value):
+        raise ValueError(
+            "user_id must be a pseudonymous ID without emails or spaces (e.g. 'family-01')."
+        )
+    if not _PSEUDONYMOUS_USER_ID_RE.fullmatch(value):
+        raise ValueError(
+            "user_id must be 2 to 40 characters using only letters, digits, hyphens, or underscores."
+        )
+    return value
+
+
+def _normalise_tag_list(value: object) -> object:
+    """Trim and deduplicate short text lists while preserving strict list[str] checks."""
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        cleaned: list[str] = []
+        for item in value:
+            normalised = item.strip().lower()
+            if normalised and normalised not in cleaned:
+                cleaned.append(normalised)
+        return cleaned
+    return value
+
+
+class TravellerDietaryProfile(BaseModel):
+    """Persistent synthetic dietary and travel-style profile for a pseudonymous family ID."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    user_id: str = Field(
+        ...,
+        description="Pseudonymous family identifier without emails or spaces (e.g. 'family-01').",
+    )
+    adult_diet: DietPreference = Field(
+        ...,
+        description="Adult dietary preference: vegetarian, vegan, non_vegetarian, or any.",
+    )
+    child_diet: DietPreference = Field(
+        ...,
+        description="Child dietary preference: vegetarian, vegan, non_vegetarian, or any.",
+    )
+    allergies: list[str] = Field(
+        default_factory=list,
+        description="Optional list of dietary allergies (for example ['peanuts']).",
+    )
+    pace: TravelPace = Field(
+        default="balanced",
+        description="Preferred family travel pace: relaxed, balanced, or active.",
+    )
+    favourite_cuisines: list[str] = Field(
+        default_factory=list,
+        description="Optional list of favourite cuisines (for example ['italian', 'portuguese']).",
+    )
+
+    @field_validator("user_id", mode="before")
+    @classmethod
+    def _check_user_id(cls, value: object) -> object:
+        return _validate_pseudonymous_user_id(value)
+
+    @field_validator("adult_diet", "child_diet", mode="before")
+    @classmethod
+    def _clean_diet(cls, value: object) -> object:
+        return _normalise_diet_text(value)
+
+    @field_validator("pace", mode="before")
+    @classmethod
+    def _clean_pace(cls, value: object) -> object:
+        return _normalise_simple_text(value)
+
+    @field_validator("allergies", "favourite_cuisines", mode="before")
+    @classmethod
+    def _clean_lists(cls, value: object) -> object:
+        return _normalise_tag_list(value)
+
+
+class TravellerProfileLookupRequest(BaseModel):
+    """Validated input for retrieving a saved traveller dietary profile."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    user_id: str = Field(
+        ...,
+        description="Pseudonymous family identifier without emails or spaces (e.g. 'family-01').",
+    )
+
+    @field_validator("user_id", mode="before")
+    @classmethod
+    def _check_user_id(cls, value: object) -> object:
+        return _validate_pseudonymous_user_id(value)
+
+
+class TravellerProfileResponse(BaseModel):
+    """Structured response returned when saving or reading a traveller profile."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    status: Literal["ok"] = "ok"
+    message: str
+    profile: TravellerDietaryProfile
 
 
 # --- Shared Guided Error Model ---

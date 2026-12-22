@@ -66,3 +66,46 @@ persistent SQLite/memory, OpenTelemetry/JSON logging, or Terraform yet).
   (`ConciergePolicyPlugin`).
 - Blocks prompt-injection or human-approval bypass attempts, never allows payment
   card or passport requests, and runs a lightweight post-response self-evaluation check.
+
+## Stage 3 (v3): Context, Persistent State, Compaction & Async Memory
+
+### Scope Boundary
+Stay 100% synthetic (no real names, emails, keys, internal links, Day 4 OpenTelemetry/JSON
+logging/full PII redaction, or Day 5 Terraform/Secret Manager/CI yet). Keep the verified
+models (`gemini-3.5-flash` and `gemini-3.1-pro-preview`) and keep `root_agent` loadable
+by `adk web`.
+
+### Persistent Session State (`holiday_concierge/memory/store.py`)
+- `ConciergeStateStore` backed by SQLite (path from `CONCIERGE_DB_PATH`, defaulting to
+  `concierge_state.db`) with tables for `traveller_profiles`, `session_memories`, and
+  `reservation_approvals`.
+- Stage 2 HITL reservation approvals (`pending_confirmation`, `confirmed`, `cancelled`)
+  persist in `ConciergeStateStore` across restarts with identical tool signatures.
+- Two validated profile tools attached to `root_agent` (strict Pydantic v2 `extra="forbid"`,
+  Google-style docstrings, guided `ToolErrorResponse`):
+  - `save_traveller_dietary_profile`: allows pseudonymous IDs (for example `family-01`)
+    and rejects emails or spaces in `user_id`; stores `adult_diet`, `child_diet`,
+    `allergies`, `pace`, and `favourite_cuisines`.
+  - `get_traveller_dietary_profile`: retrieves a saved profile or returns a guided
+    `PROFILE_NOT_FOUND` error.
+- `build_adk_session_service(db_path)` returns an ADK SQLite-backed session service
+  (`SqliteSessionService` or `DatabaseSessionService`) with a clean fallback to
+  `InMemorySessionService` if optional async DB drivers are unavailable.
+
+### History Compaction (`holiday_concierge/memory/compaction.py`)
+- `compact_conversation_history(messages, max_tokens=2400, keep_recent_turns=4)` estimates
+  token usage, keeps short chats untouched, and collapses older turns into a single concise
+  system summary when over budget.
+- `build_adk_compaction_config(compaction_interval=5, overlap_size=2)` builds ADK's
+  `EventsCompactionConfig`, wired into an ADK `App` and `build_runner()` helper in
+  `holiday_concierge/agent.py`.
+
+### Async Memory Operations (`holiday_concierge/memory/async_memory.py`)
+- `AsyncMemoryConsolidator` uses `asyncio.Queue`, `asyncio.create_task`, and
+  `asyncio.to_thread` to consolidate and persist short session memory notes into
+  `ConciergeStateStore` in the background without blocking turns, plus `flush_and_stop()`.
+- Wired via a safe non-blocking `after_agent_callback` hook on `root_agent`.
+
+### Production Migration Note
+- Local SQLite persistence and background consolidation swap cleanly for Vertex AI Session
+  Service and Vertex AI Memory Bank in production deployments.
