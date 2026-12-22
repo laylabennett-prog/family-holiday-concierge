@@ -2,3 +2,5 @@ google-adk
 google-genai
 pydantic>=2,<3
 aiosqlite
+opentelemetry-api
+opentelemetry-sdk

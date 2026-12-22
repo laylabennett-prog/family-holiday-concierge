@@ -17,6 +17,7 @@ from typing import Any, Optional, Union
 
 from google.adk.sessions import BaseSessionService, InMemorySessionService
 
+from ..observability.redaction import redact_pii, redact_text
 from ..schemas import (
     PendingReservation,
     ReservationStatus,
@@ -98,7 +99,13 @@ class ConciergeStateStore:
         self,
         profile: TravellerDietaryProfile,
     ) -> TravellerDietaryProfile:
-        """Insert or update a pseudonymous family dietary profile."""
+        """Insert or update a pseudonymous family dietary profile (redacted before write)."""
+        cleaned_profile = profile.model_copy(
+            update={
+                "allergies": redact_pii(profile.allergies),
+                "favourite_cuisines": redact_pii(profile.favourite_cuisines),
+            }
+        )
         now = _utc_now_iso()
         with closing(self._connect()) as conn:
             with conn:
@@ -122,16 +129,16 @@ class ConciergeStateStore:
                         updated_at = excluded.updated_at
                     """,
                     (
-                        profile.user_id,
-                        profile.adult_diet,
-                        profile.child_diet,
-                        json.dumps(profile.allergies),
-                        profile.pace,
-                        json.dumps(profile.favourite_cuisines),
+                        cleaned_profile.user_id,
+                        cleaned_profile.adult_diet,
+                        cleaned_profile.child_diet,
+                        json.dumps(cleaned_profile.allergies),
+                        cleaned_profile.pace,
+                        json.dumps(cleaned_profile.favourite_cuisines),
                         now,
                     ),
                 )
-        return profile
+        return cleaned_profile
 
     def get_traveller_profile(
         self,
@@ -167,7 +174,10 @@ class ConciergeStateStore:
         self,
         reservation: PendingReservation,
     ) -> PendingReservation:
-        """Persist a staged, confirmed, or cancelled mock reservation approval."""
+        """Persist a staged, confirmed, or cancelled mock reservation (redacting notes)."""
+        cleaned_reservation = reservation.model_copy(
+            update={"special_notes": redact_text(reservation.special_notes)}
+        )
         now = _utc_now_iso()
         with closing(self._connect()) as conn:
             with conn:
@@ -199,20 +209,20 @@ class ConciergeStateStore:
                         updated_at = excluded.updated_at
                     """,
                     (
-                        reservation.approval_id,
-                        reservation.status,
-                        reservation.destination,
-                        reservation.restaurant_name,
-                        reservation.party_size,
-                        reservation.requested_date,
-                        reservation.requested_time,
-                        reservation.adult_diet,
-                        reservation.child_diet,
-                        reservation.special_notes,
+                        cleaned_reservation.approval_id,
+                        cleaned_reservation.status,
+                        cleaned_reservation.destination,
+                        cleaned_reservation.restaurant_name,
+                        cleaned_reservation.party_size,
+                        cleaned_reservation.requested_date,
+                        cleaned_reservation.requested_time,
+                        cleaned_reservation.adult_diet,
+                        cleaned_reservation.child_diet,
+                        cleaned_reservation.special_notes,
                         now,
                     ),
                 )
-        return reservation
+        return cleaned_reservation
 
     def get_reservation_approval(
         self,
@@ -286,7 +296,9 @@ class ConciergeStateStore:
         session_id: str,
         summary: str,
     ) -> dict[str, Any]:
-        """Persist a short consolidated memory note for a session."""
+        """Persist a redacted short consolidated memory note for a session."""
+        safe_user_id = redact_text(user_id)
+        safe_summary = redact_text(summary)
         now = _utc_now_iso()
         with closing(self._connect()) as conn:
             with conn:
@@ -296,14 +308,14 @@ class ConciergeStateStore:
                         user_id, session_id, summary, created_at
                     ) VALUES (?, ?, ?, ?)
                     """,
-                    (user_id, session_id, summary, now),
+                    (safe_user_id, session_id, safe_summary, now),
                 )
                 row_id = int(cursor.lastrowid)
         return {
             "id": row_id,
-            "user_id": user_id,
+            "user_id": safe_user_id,
             "session_id": session_id,
-            "summary": summary,
+            "summary": safe_summary,
             "created_at": now,
         }
 

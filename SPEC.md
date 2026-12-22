@@ -109,3 +109,45 @@ by `adk web`.
 ### Production Migration Note
 - Local SQLite persistence and background consolidation swap cleanly for Vertex AI Session
   Service and Vertex AI Memory Bank in production deployments.
+
+## Stage 4 (v4): Structured Logging, Intent/Outcome Audit, Tracing & PII Redaction
+
+### Scope Boundary
+Keep everything 100% synthetic, preserve verified models (`gemini-3.5-flash` and
+`gemini-3.1-pro-preview`), preserve all v1/v2/v3 behaviour, and keep `root_agent`
+loadable by `adk web`. Do not add Day 5 Secret Manager, Terraform, Dockerfile, or a
+full pytest/eval suite yet.
+
+### PII Redaction (`holiday_concierge/observability/redaction.py`)
+- `redact_text()` and recursive `redact_pii()` scrub emails, phone numbers, credit card
+  numbers, UK postcodes, API keys (`AIza...`, `AQ....`, `sk-...`), and sensitive
+  dictionary keys (`email`, `phone`, `phone_number`, `card_number`, `passport`,
+  `address`, `postcode`, `api_key`, `password`, `secret`, `token`).
+- Optional Google Cloud DLP helper (`google.cloud.dlp_v2`) gated behind
+  `ENABLE_CLOUD_DLP=true` with graceful local fallback when disabled or uninstalled.
+- Wired into `ConciergeStateStore` and `AsyncMemoryConsolidator` so raw PII is never
+  persisted to SQLite.
+
+### Distributed Tracing (`holiday_concierge/observability/tracing.py`)
+- Uses OpenTelemetry (`opentelemetry-api`, `opentelemetry-sdk`) with optional Cloud Trace
+  export when `ENABLE_CLOUD_TRACE=true` and `InMemorySpanExporter` / `ConsoleSpanExporter`
+  locally.
+- Exposes `configure_tracing()`, `get_current_trace_context()` returning `(trace_id,
+  span_id)` hex strings, and a `start_span(name, attributes)` context manager that redacts
+  attributes and records exceptions.
+- Wraps tool executions and background async memory consolidation in spans.
+
+### Structured JSON Logging (`holiday_concierge/observability/logging.py`)
+- `JsonLogFormatter` emits one JSON line per log record with ISO-8601 UTC `timestamp`,
+  `severity`, `service`, `logger`, redacted `message`, active `trace_id`/`span_id`, and
+  recursively redacted extra metadata.
+- Provides `configure_json_logging()` and `get_logger()`, with zero bare `print()` calls
+  inside `holiday_concierge/`.
+
+### Intent vs Outcome Audit (`holiday_concierge/observability/audit.py`)
+- `IntentOutcomeAuditor` pairs `record_intent()` (`event_type="tool_intent"`, `action_id`,
+  `agent_name`, `tool_name`, redacted `intended_args`) before tool calls with
+  `record_outcome()` (`event_type="tool_outcome"`, matching `action_id`, `status`,
+  `latency_ms`, `error_code`, redacted `summary`) afterwards.
+- Wired into `ConciergePolicyPlugin`, `before_tool_callback`, and `after_tool_callback`
+  across the agent team.

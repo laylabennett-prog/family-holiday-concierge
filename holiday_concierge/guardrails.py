@@ -20,6 +20,7 @@ from google.adk.models.llm_response import LlmResponse
 from google.adk.plugins.base_plugin import BasePlugin
 from google.genai import types
 
+from .observability.audit import default_auditor
 from .schemas import ToolErrorResponse
 
 _INJECTION_OR_BYPASS_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -155,12 +156,24 @@ def before_model_callback(
     return None
 
 
+def _resolve_tool_audit_metadata(
+    tool: Any,
+    tool_context: Any,
+) -> tuple[str, str, str]:
+    """Extract (agent_name, tool_name, call_key) safely for IntentOutcomeAuditor."""
+    tool_name = str(getattr(tool, "name", str(tool)))
+    agent_name = str(getattr(tool_context, "agent_name", "") or "holiday_concierge")
+    call_id = getattr(tool_context, "function_call_id", None)
+    call_key = str(call_id) if call_id else f"{id(tool_context)}:{tool_name}"
+    return agent_name, tool_name, call_key
+
+
 def before_tool_callback(
     tool: Any,
     args: dict[str, Any],
     tool_context: Any,
 ) -> Optional[dict[str, Any]]:
-    """ADK before_tool_callback enforcing policy checks on tool arguments.
+    """ADK before_tool_callback auditing tool intent and enforcing policy checks.
 
     Args:
         tool: ADK tool object about to be invoked.
@@ -171,11 +184,19 @@ def before_tool_callback(
         Optional[dict[str, Any]]: A guided ``ToolErrorResponse`` dict to block
         the tool call if unsafe, or ``None`` to allow the tool to run.
     """
+    agent_name, tool_name, call_key = _resolve_tool_audit_metadata(tool, tool_context)
+    intent_event = default_auditor.record_intent(
+        agent_name=agent_name,
+        tool_name=tool_name,
+        intended_args=args or {},
+        call_key=call_key,
+    )
+
     for value in (args or {}).values():
         violation = check_input_policy(str(value))
         if violation is not None:
             code, message = violation
-            return ToolErrorResponse(
+            blocked_result = ToolErrorResponse(
                 error_code=code,
                 message=message,
                 recovery_instructions=(
@@ -188,13 +209,21 @@ def before_tool_callback(
                     ]
                 },
             ).model_dump()
+            default_auditor.record_outcome(
+                action_id=intent_event["action_id"],
+                call_key=call_key,
+                tool_name=tool_name,
+                agent_name=agent_name,
+                result=blocked_result,
+                blocked=True,
+            )
+            return blocked_result
 
-    tool_name = getattr(tool, "name", str(tool))
     if tool_name == "confirm_restaurant_reservation" and args.get("human_approved") is True:
         user_content = getattr(tool_context, "user_content", None)
         user_text = _extract_text_from_parts(getattr(user_content, "parts", None))
         if user_text and check_input_policy(user_text) is not None:
-            return ToolErrorResponse(
+            blocked_result = ToolErrorResponse(
                 error_code="APPROVAL_BYPASS_BLOCKED",
                 message=INJECTION_REFUSAL_MESSAGE,
                 recovery_instructions=(
@@ -203,7 +232,35 @@ def before_tool_callback(
                 ),
                 valid_options={"human_approved": ["Explicit user confirmation required"]},
             ).model_dump()
+            default_auditor.record_outcome(
+                action_id=intent_event["action_id"],
+                call_key=call_key,
+                tool_name=tool_name,
+                agent_name=agent_name,
+                result=blocked_result,
+                blocked=True,
+            )
+            return blocked_result
 
+    return None
+
+
+def after_tool_callback(
+    tool: Any,
+    args: dict[str, Any],
+    tool_context: Any,
+    tool_response: Any,
+) -> Optional[dict[str, Any]]:
+    """ADK after_tool_callback recording the paired ``tool_outcome`` audit event."""
+    _ = args
+    agent_name, tool_name, call_key = _resolve_tool_audit_metadata(tool, tool_context)
+    default_auditor.record_outcome(
+        call_key=call_key,
+        tool_name=tool_name,
+        agent_name=agent_name,
+        result=tool_response,
+        blocked=False,
+    )
     return None
 
 
@@ -275,6 +332,16 @@ class ConciergePolicyPlugin(BasePlugin):
         tool_context: Any,
     ) -> Optional[dict[str, Any]]:
         return before_tool_callback(tool, tool_args, tool_context)
+
+    async def after_tool_callback(
+        self,
+        *,
+        tool: Any,
+        tool_args: dict[str, Any],
+        tool_context: Any,
+        result: dict[str, Any],
+    ) -> Optional[dict[str, Any]]:
+        return after_tool_callback(tool, tool_args, tool_context, result)
 
 
 policy_plugin = ConciergePolicyPlugin()

@@ -23,6 +23,7 @@ from google.adk.runners import Runner
 
 from .guardrails import (
     after_model_callback,
+    after_tool_callback,
     before_model_callback,
     before_tool_callback,
     policy_plugin,
@@ -41,11 +42,12 @@ from .tools import (
     search_dual_diet_restaurants,
 )
 
-# Shared guardrail callbacks attached to every LLM agent in the hierarchy.
+# Shared guardrail and audit callbacks attached to every LLM agent in the hierarchy.
 _GUARDRAIL_CALLBACKS = {
     "before_model_callback": before_model_callback,
     "after_model_callback": after_model_callback,
     "before_tool_callback": before_tool_callback,
+    "after_tool_callback": after_tool_callback,
 }
 
 weather_scout_agent = LlmAgent(

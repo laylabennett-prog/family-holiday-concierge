@@ -8,14 +8,19 @@ import asyncio
 from typing import Any, Optional
 
 from ..guardrails import check_input_policy
+from ..observability.logging import get_logger
+from ..observability.redaction import redact_text
+from ..observability.tracing import start_span
 from .store import ConciergeStateStore, get_state_store
 
 MAX_MEMORY_NOTE_CHARS: int = 280
+_logger = get_logger("holiday_concierge.memory.async_memory")
 
 
 def _consolidate_note(raw_note: str) -> str:
-    """Normalise and trim a raw turn note into a concise persistent summary."""
-    cleaned = " ".join(raw_note.split())
+    """Redact PII, normalise whitespace, and trim a turn note into a concise summary."""
+    scrubbed = redact_text(raw_note)
+    cleaned = " ".join(scrubbed.split())
     if len(cleaned) > MAX_MEMORY_NOTE_CHARS:
         return cleaned[: MAX_MEMORY_NOTE_CHARS - 3].rstrip() + "..."
     return cleaned
@@ -95,12 +100,20 @@ class AsyncMemoryConsolidator:
                     return
                 user_id, session_id, summary = item
                 store = self._resolve_store()
-                await asyncio.to_thread(
-                    store.add_session_memory,
-                    user_id,
-                    session_id,
-                    summary,
-                )
+                with start_span(
+                    "memory.consolidate_session_note",
+                    attributes={"user_id": user_id, "session_id": session_id},
+                ):
+                    await asyncio.to_thread(
+                        store.add_session_memory,
+                        user_id,
+                        session_id,
+                        summary,
+                    )
+                    _logger.debug(
+                        "Consolidated session memory note",
+                        extra={"user_id": user_id, "session_id": session_id},
+                    )
             finally:
                 self._queue.task_done()
 

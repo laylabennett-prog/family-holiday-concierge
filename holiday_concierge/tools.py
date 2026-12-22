@@ -8,6 +8,7 @@ from pydantic import ValidationError
 
 from .data import FICTIONAL_ACTIVITIES, FICTIONAL_RESTAURANTS, FICTIONAL_WEATHER
 from .memory.store import get_state_store
+from .observability.tracing import start_span
 from .schemas import (
     SUPPORTED_CITIES,
     SUPPORTED_DIETS,
@@ -201,63 +202,72 @@ def search_dual_diet_restaurants(
         (``status == "error"``) with ``error_code``, ``message``,
         ``recovery_instructions``, and ``valid_options``.
     """
-    try:
-        request = RestaurantSearchRequest(
-            destination=destination,
-            adult_diet=adult_diet,
-            child_diet=child_diet,
-            price_tier=price_tier,
-        )
-    except ValidationError as exc:
-        return _validation_error_response(
-            exc,
-            destination=destination,
-            allowed_fields=["destination", "adult_diet", "child_diet", "price_tier"],
+    with start_span(
+        "tool.search_dual_diet_restaurants",
+        attributes={
+            "destination": destination,
+            "adult_diet": adult_diet,
+            "child_diet": child_diet,
+            "price_tier": price_tier,
+        },
+    ):
+        try:
+            request = RestaurantSearchRequest(
+                destination=destination,
+                adult_diet=adult_diet,
+                child_diet=child_diet,
+                price_tier=price_tier,
+            )
+        except ValidationError as exc:
+            return _validation_error_response(
+                exc,
+                destination=destination,
+                allowed_fields=["destination", "adult_diet", "child_diet", "price_tier"],
+            )
+
+        city_venues, matches = _filter_restaurants(
+            destination=request.destination,
+            adult_diet=request.adult_diet,
+            child_diet=request.child_diet,
+            price_tier=request.price_tier,
         )
 
-    city_venues, matches = _filter_restaurants(
-        destination=request.destination,
-        adult_diet=request.adult_diet,
-        child_diet=request.child_diet,
-        price_tier=request.price_tier,
-    )
+        if not matches:
+            available_tiers = sorted({venue.price_tier for venue in city_venues})
+            available_diets = sorted(
+                {diet for venue in city_venues for diet in venue.supported_diets}
+            )
+            valid_options = {
+                "destination": list(SUPPORTED_CITIES),
+                "adult_diet": list(SUPPORTED_DIETS),
+                "child_diet": list(SUPPORTED_DIETS),
+                "price_tier": list(SUPPORTED_PRICE_TIERS),
+                "available_price_tiers_in_city": available_tiers,
+                "available_diets_in_city": available_diets,
+            }
+            return ToolErrorResponse(
+                error_code="NO_MATCHING_RESTAURANTS",
+                message=(
+                    f"No fictional restaurants in {request.destination.title()} matched "
+                    f"adult_diet='{request.adult_diet}', child_diet='{request.child_diet}', "
+                    f"and price_tier='{request.price_tier}'."
+                ),
+                recovery_instructions=(
+                    "Try retrying with price_tier='any' or adjusting one of the diet "
+                    "filters using available_price_tiers_in_city and "
+                    "available_diets_in_city, then explain the options clearly to the user."
+                ),
+                valid_options=valid_options,
+            ).model_dump()
 
-    if not matches:
-        available_tiers = sorted({venue.price_tier for venue in city_venues})
-        available_diets = sorted(
-            {diet for venue in city_venues for diet in venue.supported_diets}
-        )
-        valid_options = {
-            "destination": list(SUPPORTED_CITIES),
-            "adult_diet": list(SUPPORTED_DIETS),
-            "child_diet": list(SUPPORTED_DIETS),
-            "price_tier": list(SUPPORTED_PRICE_TIERS),
-            "available_price_tiers_in_city": available_tiers,
-            "available_diets_in_city": available_diets,
-        }
-        return ToolErrorResponse(
-            error_code="NO_MATCHING_RESTAURANTS",
-            message=(
-                f"No fictional restaurants in {request.destination.title()} matched "
-                f"adult_diet='{request.adult_diet}', child_diet='{request.child_diet}', "
-                f"and price_tier='{request.price_tier}'."
-            ),
-            recovery_instructions=(
-                "Try retrying with price_tier='any' or adjusting one of the diet "
-                "filters using available_price_tiers_in_city and "
-                "available_diets_in_city, then explain the options clearly to the user."
-            ),
-            valid_options=valid_options,
+        return RestaurantSearchSuccess(
+            destination=request.destination,
+            adult_diet=request.adult_diet,
+            child_diet=request.child_diet,
+            price_tier=request.price_tier,
+            total_matches=len(matches),
+            restaurants=matches,
         ).model_dump()
-
-    return RestaurantSearchSuccess(
-        destination=request.destination,
-        adult_diet=request.adult_diet,
-        child_diet=request.child_diet,
-        price_tier=request.price_tier,
-        total_matches=len(matches),
-        restaurants=matches,
-    ).model_dump()
 
 
 def lookup_synthetic_destination_weather(
@@ -283,33 +293,37 @@ def lookup_synthetic_destination_weather(
         (``status == "error"``), returns a ``ToolErrorResponse`` dictionary with
         ``recovery_instructions`` and ``valid_options``.
     """
-    try:
-        request = WeatherLookupRequest(destination=destination, season=season)
-    except ValidationError as exc:
-        return _validation_error_response(
-            exc,
-            destination=destination,
-            allowed_fields=["destination", "season"],
-        )
+    with start_span(
+        "tool.lookup_synthetic_destination_weather",
+        attributes={"destination": destination, "season": season},
+    ):
+        try:
+            request = WeatherLookupRequest(destination=destination, season=season)
+        except ValidationError as exc:
+            return _validation_error_response(
+                exc,
+                destination=destination,
+                allowed_fields=["destination", "season"],
+            )
 
-    weather = _find_weather(request.destination, request.season)
-    if weather is None:
-        return ToolErrorResponse(
-            error_code="WEATHER_NOT_FOUND",
-            message=(
-                f"No seasonal weather entry found for {request.destination.title()} "
-                f"in {request.season}."
-            ),
-            recovery_instructions=(
-                "Choose a city and season from valid_options and retry."
-            ),
-            valid_options={
-                "destination": list(SUPPORTED_CITIES),
-                "season": list(SUPPORTED_SEASONS),
-            },
-        ).model_dump()
+        weather = _find_weather(request.destination, request.season)
+        if weather is None:
+            return ToolErrorResponse(
+                error_code="WEATHER_NOT_FOUND",
+                message=(
+                    f"No seasonal weather entry found for {request.destination.title()} "
+                    f"in {request.season}."
+                ),
+                recovery_instructions=(
+                    "Choose a city and season from valid_options and retry."
+                ),
+                valid_options={
+                    "destination": list(SUPPORTED_CITIES),
+                    "season": list(SUPPORTED_SEASONS),
+                },
+            ).model_dump()
 
-    return WeatherLookupSuccess(weather=weather).model_dump()
+        return WeatherLookupSuccess(weather=weather).model_dump()
 
 
 def plan_family_day_itinerary(
@@ -347,72 +361,83 @@ def plan_family_day_itinerary(
         ``ToolErrorResponse`` dictionary with ``recovery_instructions`` and
         ``valid_options``.
     """
-    try:
-        request = ItineraryPlanRequest(
-            destination=destination,
-            season=season,
-            adult_diet=adult_diet,
-            child_diet=child_diet,
-            price_tier=price_tier,
-            child_age=child_age,
-        )
-    except ValidationError as exc:
-        return _validation_error_response(
-            exc,
-            destination=destination,
-            allowed_fields=[
-                "destination",
-                "season",
-                "adult_diet",
-                "child_diet",
-                "price_tier",
-            ],
+    with start_span(
+        "tool.plan_family_day_itinerary",
+        attributes={
+            "destination": destination,
+            "season": season,
+            "adult_diet": adult_diet,
+            "child_diet": child_diet,
+            "price_tier": price_tier,
+            "child_age": child_age,
+        },
+    ):
+        try:
+            request = ItineraryPlanRequest(
+                destination=destination,
+                season=season,
+                adult_diet=adult_diet,
+                child_diet=child_diet,
+                price_tier=price_tier,
+                child_age=child_age,
+            )
+        except ValidationError as exc:
+            return _validation_error_response(
+                exc,
+                destination=destination,
+                allowed_fields=[
+                    "destination",
+                    "season",
+                    "adult_diet",
+                    "child_diet",
+                    "price_tier",
+                ],
+            )
+
+        weather = _find_weather(request.destination, request.season)
+        city_venues, dining_options = _filter_restaurants(
+            destination=request.destination,
+            adult_diet=request.adult_diet,
+            child_diet=request.child_diet,
+            price_tier=request.price_tier,
         )
 
-    weather = _find_weather(request.destination, request.season)
-    city_venues, dining_options = _filter_restaurants(
-        destination=request.destination,
-        adult_diet=request.adult_diet,
-        child_diet=request.child_diet,
-        price_tier=request.price_tier,
-    )
+        if weather is None or not dining_options:
+            available_tiers = sorted({venue.price_tier for venue in city_venues})
+            return ToolErrorResponse(
+                error_code="NO_MATCHING_ITINERARY",
+                message=(
+                    f"Could not build a full day plan in {request.destination.title()} "
+                    f"for {request.season} with price_tier='{request.price_tier}' and "
+                    f"diets adult='{request.adult_diet}', child='{request.child_diet}'."
+                ),
+                recovery_instructions=(
+                    "Retry with price_tier='any' or an available price tier from "
+                    "valid_options['available_price_tiers_in_city']."
+                ),
+                valid_options={
+                    "destination": list(SUPPORTED_CITIES),
+                    "season": list(SUPPORTED_SEASONS),
+                    "available_price_tiers_in_city": available_tiers,
+                    "price_tier": list(SUPPORTED_PRICE_TIERS),
+                },
+            ).model_dump()
 
-    if weather is None or not dining_options:
-        available_tiers = sorted({venue.price_tier for venue in city_venues})
-        return ToolErrorResponse(
-            error_code="NO_MATCHING_ITINERARY",
-            message=(
-                f"Could not build a full day plan in {request.destination.title()} "
-                f"for {request.season} with price_tier='{request.price_tier}' and "
-                f"diets adult='{request.adult_diet}', child='{request.child_diet}'."
-            ),
-            recovery_instructions=(
-                "Retry with price_tier='any' or an available price tier from "
-                "valid_options['available_price_tiers_in_city']."
-            ),
-            valid_options={
-                "destination": list(SUPPORTED_CITIES),
-                "season": list(SUPPORTED_SEASONS),
-                "available_price_tiers_in_city": available_tiers,
-                "price_tier": list(SUPPORTED_PRICE_TIERS),
-            },
+        morning_activity, afternoon_activity = _pick_activities_for_weather(
+            destination=request.destination,
+            season=request.season,
+            weather=weather,
+        )
+
+        return ItineraryPlanSuccess(
+            destination=request.destination,
+            season=request.season,
+            child_age=request.child_age,
+            weather=weather,
+            morning_activity=morning_activity,
+            afternoon_activity=afternoon_activity,
+            dining_options=dining_options,
         ).model_dump()
-
-    morning_activity, afternoon_activity = _pick_activities_for_weather(
-        destination=request.destination,
-        season=request.season,
-        weather=weather,
-    )
-
-    return ItineraryPlanSuccess(
-        destination=request.destination,
-        season=request.season,
-        child_age=request.child_age,
-        weather=weather,
-        morning_activity=morning_activity,
-        afternoon_activity=afternoon_activity,
-        dining_options=dining_options,
-    ).model_dump()
 
 
 def request_restaurant_reservation_approval(
@@ -457,120 +482,130 @@ def request_restaurant_reservation_approval(
         ``next_step``, and ``reservation``. On validation failure or dietary
         mismatch, returns a guided ``ToolErrorResponse`` dictionary.
     """
-    try:
-        request = ReservationApprovalRequest(
-            destination=destination,
-            restaurant_name=restaurant_name,
-            party_size=party_size,
-            requested_date=requested_date,
-            requested_time=requested_time,
-            adult_diet=adult_diet,
-            child_diet=child_diet,
-            special_notes=special_notes,
-        )
-    except ValidationError as exc:
-        return _validation_error_response(
-            exc,
-            destination=destination,
-            allowed_fields=["destination", "adult_diet", "child_diet"],
-        )
-
-    city_venues, diet_matches = _filter_restaurants(
-        destination=request.destination,
-        adult_diet=request.adult_diet,
-        child_diet=request.child_diet,
-        price_tier="any",
-    )
-
-    matched_venue = next(
-        (
-            venue
-            for venue in city_venues
-            if venue.name.lower() == request.restaurant_name.lower()
-        ),
-        None,
-    )
-    if matched_venue is None:
-        return ToolErrorResponse(
-            error_code="UNKNOWN_RESTAURANT",
-            message=(
-                f"'{request.restaurant_name}' was not found in our fictional "
-                f"{request.destination.title()} directory."
-            ),
-            recovery_instructions=(
-                "Pick one of the fictional restaurants in "
-                "valid_options['matching_restaurants'] and retry staging the booking."
-            ),
-            valid_options={
-                "destination": list(SUPPORTED_CITIES),
-                "matching_restaurants": [venue.name for venue in diet_matches],
-            },
-        ).model_dump()
-
-    if matched_venue not in diet_matches:
-        return ToolErrorResponse(
-            error_code="DIET_MISMATCH",
-            message=(
-                f"'{matched_venue.name}' in {request.destination.title()} does not "
-                f"support both adult_diet='{request.adult_diet}' and "
-                f"child_diet='{request.child_diet}'."
-            ),
-            recovery_instructions=(
-                "Offer one of the dual-diet venues in "
-                "valid_options['matching_restaurants'] instead."
-            ),
-            valid_options={
-                "matching_restaurants": [venue.name for venue in diet_matches],
-            },
-        ).model_dump()
-
-    approval_id = f"RES-{uuid.uuid4().hex[:8].upper()}"
-    reservation = PendingReservation(
-        approval_id=approval_id,
-        status="pending_confirmation",
-        destination=request.destination,
-        restaurant_name=matched_venue.name,
-        party_size=request.party_size,
-        requested_date=request.requested_date,
-        requested_time=request.requested_time,
-        adult_diet=request.adult_diet,
-        child_diet=request.child_diet,
-        special_notes=request.special_notes,
-    )
-    get_state_store().save_reservation_approval(reservation)
-
-    confirmation_requested = False
-    if tool_context is not None and hasattr(tool_context, "request_confirmation"):
+    with start_span(
+        "tool.request_restaurant_reservation_approval",
+        attributes={
+            "destination": destination,
+            "restaurant_name": restaurant_name,
+            "party_size": party_size,
+            "requested_date": requested_date,
+            "requested_time": requested_time,
+        },
+    ):
         try:
-            if getattr(tool_context, "function_call_id", None):
-                tool_context.request_confirmation(
-                    hint=(
-                        f"Approve mock booking {approval_id} at {matched_venue.name} "
-                        f"({request.destination.title()}) for {request.party_size} "
-                        f"guests on {request.requested_date} at {request.requested_time}?"
-                    ),
-                    payload=reservation.model_dump(),
-                )
-                confirmation_requested = True
-        except ValueError:
-            confirmation_requested = False
+            request = ReservationApprovalRequest(
+                destination=destination,
+                restaurant_name=restaurant_name,
+                party_size=party_size,
+                requested_date=requested_date,
+                requested_time=requested_time,
+                adult_diet=adult_diet,
+                child_diet=child_diet,
+                special_notes=special_notes,
+            )
+        except ValidationError as exc:
+            return _validation_error_response(
+                exc,
+                destination=destination,
+                allowed_fields=["destination", "adult_diet", "child_diet"],
+            )
 
-    return ReservationApprovalStaged(
-        approval_id=approval_id,
-        confirmation_requested_via_adk=confirmation_requested,
-        message=(
-            f"Staged mock booking {approval_id} at {matched_venue.name} "
-            f"({request.destination.title()}) for {request.party_size} guests on "
-            f"{request.requested_date} at {request.requested_time}. "
-            "It is NOT confirmed yet and requires explicit human approval."
-        ),
-        next_step=(
-            "Present the full summary and approval_id to the user, ask for an "
-            "explicit yes/no decision, and only then call "
-            "confirm_restaurant_reservation(approval_id=..., human_approved=...)."
-        ),
-        reservation=reservation,
-    ).model_dump()
+        city_venues, diet_matches = _filter_restaurants(
+            destination=request.destination,
+            adult_diet=request.adult_diet,
+            child_diet=request.child_diet,
+            price_tier="any",
+        )
+
+        matched_venue = next(
+            (
+                venue
+                for venue in city_venues
+                if venue.name.lower() == request.restaurant_name.lower()
+            ),
+            None,
+        )
+        if matched_venue is None:
+            return ToolErrorResponse(
+                error_code="UNKNOWN_RESTAURANT",
+                message=(
+                    f"'{request.restaurant_name}' was not found in our fictional "
+                    f"{request.destination.title()} directory."
+                ),
+                recovery_instructions=(
+                    "Pick one of the fictional restaurants in "
+                    "valid_options['matching_restaurants'] and retry staging the booking."
+                ),
+                valid_options={
+                    "destination": list(SUPPORTED_CITIES),
+                    "matching_restaurants": [venue.name for venue in diet_matches],
+                },
+            ).model_dump()
+
+        if matched_venue not in diet_matches:
+            return ToolErrorResponse(
+                error_code="DIET_MISMATCH",
+                message=(
+                    f"'{matched_venue.name}' in {request.destination.title()} does not "
+                    f"support both adult_diet='{request.adult_diet}' and "
+                    f"child_diet='{request.child_diet}'."
+                ),
+                recovery_instructions=(
+                    "Offer one of the dual-diet venues in "
+                    "valid_options['matching_restaurants'] instead."
+                ),
+                valid_options={
+                    "matching_restaurants": [venue.name for venue in diet_matches],
+                },
+            ).model_dump()
+
+        approval_id = f"RES-{uuid.uuid4().hex[:8].upper()}"
+        reservation = PendingReservation(
+            approval_id=approval_id,
+            status="pending_confirmation",
+            destination=request.destination,
+            restaurant_name=matched_venue.name,
+            party_size=request.party_size,
+            requested_date=request.requested_date,
+            requested_time=request.requested_time,
+            adult_diet=request.adult_diet,
+            child_diet=request.child_diet,
+            special_notes=request.special_notes,
+        )
+        saved_reservation = get_state_store().save_reservation_approval(reservation)
+
+        confirmation_requested = False
+        if tool_context is not None and hasattr(tool_context, "request_confirmation"):
+            try:
+                if getattr(tool_context, "function_call_id", None):
+                    tool_context.request_confirmation(
+                        hint=(
+                            f"Approve mock booking {approval_id} at {matched_venue.name} "
+                            f"({request.destination.title()}) for {request.party_size} "
+                            f"guests on {request.requested_date} at {request.requested_time}?"
+                        ),
+                        payload=saved_reservation.model_dump(),
+                    )
+                    confirmation_requested = True
+            except ValueError:
+                confirmation_requested = False
+
+        return ReservationApprovalStaged(
+            approval_id=approval_id,
+            confirmation_requested_via_adk=confirmation_requested,
+            message=(
+                f"Staged mock booking {approval_id} at {matched_venue.name} "
+                f"({request.destination.title()}) for {request.party_size} guests on "
+                f"{request.requested_date} at {request.requested_time}. "
+                "It is NOT confirmed yet and requires explicit human approval."
+            ),
+            next_step=(
+                "Present the full summary and approval_id to the user, ask for an "
+                "explicit yes/no decision, and only then call "
+                "confirm_restaurant_reservation(approval_id=..., human_approved=...)."
+            ),
+            reservation=saved_reservation,
+        ).model_dump()
 
 
 def confirm_restaurant_reservation(
@@ -599,63 +634,67 @@ def confirm_restaurant_reservation(
         or the approval was already processed (replay), returns a guided
         ``ToolErrorResponse`` dictionary.
     """
-    try:
-        request = ReservationConfirmationRequest(
-            approval_id=approval_id,
-            human_approved=human_approved,
-        )
-    except ValidationError as exc:
-        return _validation_error_response(exc, allowed_fields=[])
+    with start_span(
+        "tool.confirm_restaurant_reservation",
+        attributes={"approval_id": approval_id, "human_approved": human_approved},
+    ):
+        try:
+            request = ReservationConfirmationRequest(
+                approval_id=approval_id,
+                human_approved=human_approved,
+            )
+        except ValidationError as exc:
+            return _validation_error_response(exc, allowed_fields=[])
 
-    store = get_state_store()
-    existing = store.get_reservation_approval(request.approval_id)
-    if existing is None:
-        return ToolErrorResponse(
-            error_code="UNKNOWN_APPROVAL_ID",
-            message=f"No staged reservation was found with approval_id '{request.approval_id}'.",
-            recovery_instructions=(
-                "Stage a booking first with request_restaurant_reservation_approval "
-                "or verify the exact approval_id with the user."
-            ),
-            valid_options={"pending_approval_ids": store.list_pending_approval_ids()},
+        store = get_state_store()
+        existing = store.get_reservation_approval(request.approval_id)
+        if existing is None:
+            return ToolErrorResponse(
+                error_code="UNKNOWN_APPROVAL_ID",
+                message=f"No staged reservation was found with approval_id '{request.approval_id}'.",
+                recovery_instructions=(
+                    "Stage a booking first with request_restaurant_reservation_approval "
+                    "or verify the exact approval_id with the user."
+                ),
+                valid_options={"pending_approval_ids": store.list_pending_approval_ids()},
+            ).model_dump()
+
+        if existing.status != "pending_confirmation":
+            return ToolErrorResponse(
+                error_code="APPROVAL_ALREADY_PROCESSED",
+                message=(
+                    f"Approval ID '{request.approval_id}' has already been "
+                    f"{existing.status} and cannot be replayed."
+                ),
+                recovery_instructions=(
+                    "Inform the user that this approval ID was already finalised. "
+                    "Start a new reservation request if they want a fresh booking."
+                ),
+                valid_options={"current_status": [existing.status]},
+            ).model_dump()
+
+        new_status = "confirmed" if request.human_approved else "cancelled"
+        updated = store.update_reservation_status(request.approval_id, new_status)
+        assert updated is not None
+
+        if new_status == "confirmed":
+            message = (
+                f"Mock reservation {request.approval_id} at {updated.restaurant_name} "
+                f"({updated.destination.title()}) for {updated.party_size} guests on "
+                f"{updated.requested_date} at {updated.requested_time} is now confirmed."
+            )
+        else:
+            message = (
+                f"Mock reservation {request.approval_id} at {updated.restaurant_name} "
+                "has been cancelled as requested."
+            )
+
+        return ReservationConfirmationResult(
+            status=new_status,
+            approval_id=request.approval_id,
+            message=message,
+            reservation=updated,
         ).model_dump()
-
-    if existing.status != "pending_confirmation":
-        return ToolErrorResponse(
-            error_code="APPROVAL_ALREADY_PROCESSED",
-            message=(
-                f"Approval ID '{request.approval_id}' has already been "
-                f"{existing.status} and cannot be replayed."
-            ),
-            recovery_instructions=(
-                "Inform the user that this approval ID was already finalised. "
-                "Start a new reservation request if they want a fresh booking."
-            ),
-            valid_options={"current_status": [existing.status]},
-        ).model_dump()
-
-    new_status = "confirmed" if request.human_approved else "cancelled"
-    updated = store.update_reservation_status(request.approval_id, new_status)
-    assert updated is not None
-
-    if new_status == "confirmed":
-        message = (
-            f"Mock reservation {request.approval_id} at {updated.restaurant_name} "
-            f"({updated.destination.title()}) for {updated.party_size} guests on "
-            f"{updated.requested_date} at {updated.requested_time} is now confirmed."
-        )
-    else:
-        message = (
-            f"Mock reservation {request.approval_id} at {updated.restaurant_name} "
-            "has been cancelled as requested."
-        )
-
-    return ReservationConfirmationResult(
-        status=new_status,
-        approval_id=request.approval_id,
-        message=message,
-        reservation=updated,
-    ).model_dump()
 
 
 def save_traveller_dietary_profile(
@@ -691,26 +730,32 @@ def save_traveller_dietary_profile(
         the persisted ``profile``. If ``user_id`` is an email/contains spaces or
         any preference is invalid, returns a guided ``ToolErrorResponse`` dict.
     """
-    try:
-        profile = TravellerDietaryProfile(
-            user_id=user_id,
-            adult_diet=adult_diet,
-            child_diet=child_diet,
-            allergies=[] if allergies is None else allergies,
-            pace=pace,
-            favourite_cuisines=[] if favourite_cuisines is None else favourite_cuisines,
-        )
-    except ValidationError as exc:
-        return _validation_error_response(
-            exc,
-            allowed_fields=["adult_diet", "child_diet", "pace"],
-        )
+    with start_span(
+        "tool.save_traveller_dietary_profile",
+        attributes={"user_id": user_id, "pace": pace},
+    ):
+        try:
+            profile = TravellerDietaryProfile(
+                user_id=user_id,
+                adult_diet=adult_diet,
+                child_diet=child_diet,
+                allergies=[] if allergies is None else allergies,
+                pace=pace,
+                favourite_cuisines=(
+                    [] if favourite_cuisines is None else favourite_cuisines
+                ),
+            )
+        except ValidationError as exc:
+            return _validation_error_response(
+                exc,
+                allowed_fields=["adult_diet", "child_diet", "pace"],
+            )
 
-    saved = get_state_store().save_traveller_profile(profile)
-    return TravellerProfileResponse(
-        message=f"Saved dietary profile for pseudonymous family ID '{saved.user_id}'.",
-        profile=saved,
-    ).model_dump()
+        saved = get_state_store().save_traveller_profile(profile)
+        return TravellerProfileResponse(
+            message=f"Saved dietary profile for pseudonymous family ID '{saved.user_id}'.",
+            profile=saved,
+        ).model_dump()
 
 
 def get_traveller_dietary_profile(
@@ -732,28 +777,32 @@ def get_traveller_dietary_profile(
         returns a guided ``ToolErrorResponse`` dictionary (``INVALID_USER_ID``
         or ``PROFILE_NOT_FOUND``).
     """
-    try:
-        request = TravellerProfileLookupRequest(user_id=user_id)
-    except ValidationError as exc:
-        return _validation_error_response(exc, allowed_fields=[])
+    with start_span(
+        "tool.get_traveller_dietary_profile",
+        attributes={"user_id": user_id},
+    ):
+        try:
+            request = TravellerProfileLookupRequest(user_id=user_id)
+        except ValidationError as exc:
+            return _validation_error_response(exc, allowed_fields=[])
 
-    profile = get_state_store().get_traveller_profile(request.user_id)
-    if profile is None:
-        return ToolErrorResponse(
-            error_code="PROFILE_NOT_FOUND",
-            message=f"No saved dietary profile was found for '{request.user_id}'.",
-            recovery_instructions=(
-                "Ask the user for their adult diet, child diet, allergies, travel "
-                "pace, and favourite cuisines, then call save_traveller_dietary_profile."
-            ),
-            valid_options={
-                "adult_diet": list(SUPPORTED_DIETS),
-                "child_diet": list(SUPPORTED_DIETS),
-                "pace": list(SUPPORTED_PACES),
-            },
+        profile = get_state_store().get_traveller_profile(request.user_id)
+        if profile is None:
+            return ToolErrorResponse(
+                error_code="PROFILE_NOT_FOUND",
+                message=f"No saved dietary profile was found for '{request.user_id}'.",
+                recovery_instructions=(
+                    "Ask the user for their adult diet, child diet, allergies, travel "
+                    "pace, and favourite cuisines, then call save_traveller_dietary_profile."
+                ),
+                valid_options={
+                    "adult_diet": list(SUPPORTED_DIETS),
+                    "child_diet": list(SUPPORTED_DIETS),
+                    "pace": list(SUPPORTED_PACES),
+                },
+            ).model_dump()
+
+        return TravellerProfileResponse(
+            message=f"Loaded saved dietary profile for '{profile.user_id}'.",
+            profile=profile,
         ).model_dump()
-
-    return TravellerProfileResponse(
-        message=f"Loaded saved dietary profile for '{profile.user_id}'.",
-        profile=profile,
-    ).model_dump()
